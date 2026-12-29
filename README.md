@@ -28,9 +28,39 @@ CLI만 쓰려면 설치 명령의 `".[mcp]"` 자리에 `.`을 넣습니다.
 
 CLI는 작업 디렉터리의 `.cli-browser.sqlite3`에 쿠키와 최근 방문 페이지를 저장합니다. 여러 작업을 독립적으로 탐색하려면 각 호출에 `--session 작업이름.sqlite3`을 지정합니다. `reset`은 선택된 세션을 초기화합니다.
 
+## 구조화된 페이지와 크롤링
+
+`select`는 현재 문서에서 CSS 선택자에 맞는 요소의 텍스트나 속성을 반환합니다. `crawl`은 같은 출처의 링크를 깊이순으로 따라가며 페이지마다 본문이나 선택한 요소를 수집합니다. 시작 페이지의 깊이는 0입니다.
+
+```powershell
+& $browser --json select 'main h1'
+& $browser --json select 'main a' --attribute href
+& $browser --json crawl https://www.iana.org/domains/reserved --selector 'main h1' --link-selector 'main a' --max-pages 5 --max-depth 1
+```
+
+다음 페이지 URL이 JSON 안에 들어 있는 API는 `--next-field paging.next`처럼 지정합니다. `--max-pages`와 `--max-depth`로 범위를 정할 수 있고, 크롤링 결과에는 페이지별 상태 코드와 요청 오류가 들어갑니다.
+
+## 폼 제출과 API 요청
+
+`forms`로 현재 페이지의 폼과 필드, 버튼 참조를 확인합니다. `submit`은 URL 인코딩을 쓰는 HTML 폼을 제출하며, 서버에서 제공한 숨은 필드와 세션 쿠키를 함께 사용합니다. 반복 필드는 `--field`를 여러 번 지정할 수 있습니다.
+
+```powershell
+& $browser --json forms
+& $browser --json submit f1 --field 'title=Hello' --field 'body=First post' --submitter b1
+```
+
+`request`는 `GET`, `HEAD`, `POST`, `PUT`, `PATCH`, `DELETE`를 지원합니다. 기본 본문 형식은 JSON이며, `--form`을 붙이면 JSON 객체를 URL 인코딩된 폼으로 보냅니다. `--auth`는 `CLI_BROWSER_API_TOKEN` 환경 변수의 Bearer 토큰을 `CLI_BROWSER_API_ORIGIN`에 지정한 출처에 전송합니다.
+
+```powershell
+& $browser --json request POST https://api.example.test/posts --data-file post.json --auth
+& $browser --json request GET https://api.example.test/posts/123 --auth
+& $browser --json request PATCH https://api.example.test/posts/123 --data-file changes.json --auth
+& $browser --json request DELETE https://api.example.test/posts/123 --auth
+```
+
 ## LLM에 연결
 
-셸 도구를 쓰는 LLM은 위 CLI 명령에 `--json`을 붙여 호출할 수 있습니다. MCP 클라이언트에서는 동일한 `open`, `snapshot`, `click`, `find`, `back`, `reset` 도구를 stdio로 호출합니다. Codex 등록 예시는 아래와 같습니다.
+셸 도구를 쓰는 LLM은 위 CLI 명령에 `--json`을 붙여 호출할 수 있습니다. MCP 클라이언트에서는 탐색, 크롤링, CSS 추출, 폼 제출, API 요청을 stdio 도구로 호출합니다. Codex 등록 예시는 아래와 같습니다.
 
 ```powershell
 codex mcp add cli-browser -- $browser mcp
@@ -40,4 +70,10 @@ codex mcp add cli-browser -- $browser mcp
 
 ## 지원 범위
 
-현재 버전은 GET 요청으로 서버가 돌려준 HTML, 일반 텍스트, JSON, XML을 처리합니다.
+서버가 반환한 HTML, 일반 텍스트, JSON, XML을 처리합니다. 페이지가 JavaScript 실행 뒤에 데이터를 받는 경우, 접근 권한이 있는 서비스 API를 `request` 또는 `crawl`에서 호출할 수 있습니다. Threads의 게시 및 프로필 조회는 해당 권한이 있는 Threads API 토큰을 사용합니다. [Meta Threads API 문서](https://www.postman.com/meta/threads/documentation/dht3nzz/threads-api)
+
+## 테스트
+
+```powershell
+.\.venv\Scripts\python.exe -m unittest discover -s tests -v
+```

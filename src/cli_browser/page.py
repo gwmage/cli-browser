@@ -1,12 +1,13 @@
 from __future__ import annotations
 
 import re
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from email.message import Message
 from itertools import islice
 from urllib.parse import quote, urljoin, urlsplit
 
 from bs4 import BeautifulSoup, NavigableString, Tag
+from soupsieve import SelectorSyntaxError, compile as compile_selector
 
 _CONTROLS = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]")
 _WHITESPACE = re.compile(r"\s+")
@@ -40,11 +41,23 @@ def http_url(value: str) -> str:
     return quote(parts._replace(netloc=netloc).geturl(), safe=":/?#[]@!$&'()*+,;=%")
 
 
-def _resolve(base: str, target: str) -> str | None:
+def resolve_url(base: str, target: str) -> str | None:
     try:
         return http_url(urljoin(base, target))
     except ValueError:
         return None
+
+
+def document_base(document: BeautifulSoup, url: str) -> str:
+    base = document.find("base", href=True)
+    return (resolve_url(url, base["href"]) if base else None) or url
+
+
+def css_selector(selector: str):
+    try:
+        return compile_selector(selector)
+    except (SelectorSyntaxError, NotImplementedError) as exc:
+        raise ValueError(f"Invalid CSS selector. {exc}") from exc
 
 
 def _html_text(root: Tag) -> str:
@@ -82,6 +95,28 @@ class Page:
     title: str
     text: str
     links: list[Link]
+    markup: str = field(default="", repr=False)
+    headers: dict[str, str] = field(default_factory=dict)
+
+    def document(self) -> BeautifulSoup:
+        return BeautifulSoup(self.markup, "html.parser")
+
+    def select(self, selector: str, attribute: str | None = None, limit: int = 20) -> dict:
+        if not 1 <= limit <= 100:
+            raise ValueError("Selection limit must be between 1 and 100.")
+        matches = []
+        for element in css_selector(selector).select(self.document(), limit=limit + 1):
+            value = element.get(attribute) if attribute else element.get_text(" ", strip=True)
+            if isinstance(value, list):
+                value = " ".join(value)
+            if value is not None:
+                value = clean_text(str(value))
+            matches.append({
+                "tag": element.name,
+                "value": value[:2000] if value is not None else None,
+                "truncated": value is not None and len(value) > 2000,
+            })
+        return {"url": self.url, "selector": selector, "elements": matches[:limit], "has_more": len(matches) > limit}
 
     def snapshot(
         self,
@@ -102,6 +137,7 @@ class Page:
             "status": self.status,
             "content_type": self.content_type,
             "title": self.title,
+            "headers": self.headers,
             "text": self.text[text_offset:text_end],
             "links": [asdict(link) for link in self.links[link_offset:link_end]],
             "next_text_offset": text_end if text_limit and text_end < len(self.text) else None,
@@ -122,10 +158,14 @@ class Page:
         return {"url": self.url, "query": query, "matches": hits}
 
 
-def parse_page(url: str, status: int, content_type: str, body: bytes) -> Page:
+def parse_page(
+    url: str, status: int, content_type: str, body: bytes, headers: dict[str, str] | None = None,
+) -> Page:
     header = Message()
     header["Content-Type"] = content_type
     media_type = header.get_content_type() if content_type else ""
+    if not body:
+        return Page(url, status, media_type, "", "", [], headers=headers or {})
     charset = header.get_content_charset()
     html = media_type in {"text/html", "application/xhtml+xml"}
     if not media_type:
@@ -138,12 +178,12 @@ def parse_page(url: str, status: int, content_type: str, body: bytes) -> Page:
                 text = body.decode(charset or "utf-8", errors="replace")
             except LookupError:
                 text = body.decode("utf-8", errors="replace")
-        return Page(url, status, media_type, "", clean_text(text), [])
+        return Page(url, status, media_type, "", clean_text(text), [], headers=headers or {})
 
     soup = BeautifulSoup(body, "html.parser", from_encoding=charset)
     title = clean_text(soup.title.get_text(" ", strip=True)) if soup.title else ""
-    base = soup.find("base", href=True)
-    base_url = (_resolve(url, base["href"]) if base else None) or url
+    base_url = document_base(soup, url)
+    markup = body.decode(soup.original_encoding or "utf-8", errors="replace")
 
     for tag in soup.select("head, script, style, template, svg, [hidden], [aria-hidden=true]"):
         if tag.parent is not None:
@@ -153,7 +193,7 @@ def parse_page(url: str, status: int, content_type: str, body: bytes) -> Page:
     links = []
     for anchor in root.find_all("a", href=True):
         target = anchor["href"].strip()
-        destination = _resolve(base_url, target) if target and not target.startswith("#") else None
+        destination = resolve_url(base_url, target) if target and not target.startswith("#") else None
         if destination is None:
             continue
         label = anchor.get_text(" ", strip=True) or anchor.get("aria-label")
@@ -162,4 +202,4 @@ def parse_page(url: str, status: int, content_type: str, body: bytes) -> Page:
             label = image["alt"] if image else anchor.get("title")
         links.append(Link(f"l{len(links) + 1}", clean_text(label or destination), destination))
 
-    return Page(url, status, media_type or "text/html", title, _html_text(root), links)
+    return Page(url, status, media_type or "text/html", title, _html_text(root), links, markup, headers or {})

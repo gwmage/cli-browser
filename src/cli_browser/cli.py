@@ -5,6 +5,8 @@ import sys
 from pathlib import Path
 
 from .browser import BrowserError
+from .crawl import crawl_site
+from .forms import Fields, list_forms, submit_form
 from .page import clean_text
 from .state import browser_session
 
@@ -29,9 +31,59 @@ def _parser() -> argparse.ArgumentParser:
     find.add_argument("query")
     find.add_argument("--limit", type=int, default=15)
 
+    select = commands.add_parser("select", help="Extract elements from the current HTML using CSS.")
+    select.add_argument("selector")
+    select.add_argument("--attribute", help="Return this attribute in place of element text.")
+    select.add_argument("--limit", type=int, default=20)
+
+    crawl = commands.add_parser("crawl", help="Follow same-origin links and collect page data.")
+    crawl.add_argument("url")
+    crawl.add_argument("--max-pages", type=int, default=10)
+    crawl.add_argument("--max-depth", type=int, default=2)
+    crawl.add_argument("--selector", help="CSS selector for content to extract from each page.")
+    crawl.add_argument("--link-selector", help="CSS selector for links to follow.")
+    crawl.add_argument("--next-field", help="Dotted JSON path containing the next page URL.")
+    crawl.add_argument("--auth", action="store_true", help="Use the configured API bearer token.")
+
+    commands.add_parser("forms", help="List fields and buttons for the current HTML forms.")
+    submit = commands.add_parser("submit", help="Submit a form on the current page.")
+    submit.add_argument("ref")
+    submit.add_argument("--field", action="append", default=[], metavar="NAME=VALUE")
+    submit.add_argument("--omit-field", action="append", default=[], metavar="NAME")
+    submit.add_argument("--submitter", help="Send the action for this submit button.")
+
+    request = commands.add_parser("request", help="Call an HTTP API, including write methods.")
+    request.add_argument("method", choices=("GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"), type=str.upper)
+    request.add_argument("url")
+    data = request.add_mutually_exclusive_group()
+    data.add_argument("--data", help="JSON request data. Use - to read from stdin.")
+    data.add_argument("--data-file", type=Path, help="Read JSON request data from a UTF-8 file.")
+    request.add_argument("--form", action="store_true", help="Send a JSON object as URL-encoded form data.")
+    request.add_argument("--auth", action="store_true", help="Use the configured API bearer token.")
+
     commands.add_parser("reset", help="Clear cookies and page history for this session.")
     commands.add_parser("mcp", help="Serve the browser tools via MCP over stdio.")
     return parser
+
+
+def _fields(values: list[str], omitted: list[str]) -> Fields:
+    fields: dict[str, list[str]] = {}
+    for value in values:
+        name, separator, content = value.partition("=")
+        if not name or not separator:
+            raise ValueError("Each field must have the form NAME=VALUE.")
+        fields.setdefault(name, []).append(content)
+    if fields.keys() & set(omitted):
+        raise ValueError("A field cannot be both provided and omitted.")
+    return fields | dict.fromkeys(omitted)
+
+
+def _request_payload(args: argparse.Namespace):
+    if args.data_file is not None:
+        return json.loads(args.data_file.read_text(encoding="utf-8-sig"))
+    if args.data == "-":
+        return json.loads(sys.stdin.buffer.read().decode("utf-8-sig"))
+    return json.loads(args.data) if args.data is not None else None
 
 
 def _run(args: argparse.Namespace) -> dict:
@@ -52,6 +104,22 @@ def _run(args: argparse.Namespace) -> dict:
                 )
             case "find":
                 return browser.page.find(args.query, args.limit)
+            case "select":
+                return browser.page.select(args.selector, args.attribute, args.limit)
+            case "crawl":
+                return crawl_site(
+                    browser, args.url, max_pages=args.max_pages, max_depth=args.max_depth,
+                    selector=args.selector, link_selector=args.link_selector,
+                    next_field=args.next_field, authenticated=args.auth,
+                )
+            case "forms":
+                return list_forms(browser.page)
+            case "submit":
+                return submit_form(browser, args.ref, _fields(args.field, args.omit_field), args.submitter).snapshot()
+            case "request":
+                return browser.request(
+                    args.method, args.url, _request_payload(args), form=args.form, authenticated=args.auth,
+                ).snapshot(text_limit=24000)
             case "reset":
                 return browser.reset()
     raise AssertionError(f"Unknown command {args.command}")
@@ -68,6 +136,10 @@ def _display(result: dict) -> None:
             print("No matches.")
         for item in result["matches"]:
             print(f"\n[{item['offset']}] {item['text']}")
+        return
+
+    if "status" not in result:
+        print(json.dumps(result, ensure_ascii=False, indent=2))
         return
 
     if result["title"]:
