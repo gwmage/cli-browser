@@ -3,14 +3,15 @@ from __future__ import annotations
 import json
 import os
 import re
+from contextlib import closing, nullcontext
 from time import monotonic
 from urllib.parse import urlencode, urldefrag, urlsplit
 
 from curl_cffi import Curl, CurlError, CurlInfo, CurlOpt
 from curl_cffi.curl import CURL_WRITEFUNC_ERROR
-from curl_cffi.requests.impersonate import DEFAULT_CHROME
 
 from .page import Page, clean_text, http_url, parse_page, resolve_url
+from .profiles import HeaderLines, RequestSettings, origin
 
 _MAX_RESPONSE_BYTES = 2 * 1024 * 1024
 _HISTORY_SIZE = 11
@@ -21,11 +22,6 @@ _VISIBLE_HEADERS = {"location", "link", "etag", "retry-after", "allow"}
 
 class BrowserError(Exception):
     """A browser operation could not be completed."""
-
-
-def origin(url: str) -> tuple[str, str | None, int]:
-    parts = urlsplit(url)
-    return parts.scheme, parts.hostname, parts.port or (443 if parts.scheme == "https" else 80)
 
 
 def _bearer(url: str) -> bytes:
@@ -44,9 +40,13 @@ def _bearer(url: str) -> bytes:
 
 
 class Browser:
-    def __init__(self, pages: list[Page] | None = None, cookies: list[bytes] | None = None):
+    def __init__(
+        self, pages: list[Page] | None = None, cookies: list[bytes] | None = None,
+        *, settings: RequestSettings | None = None,
+    ):
         self.pages = list(pages or [])
         self.cookies = list(cookies or [])
+        self._settings = settings or RequestSettings()
         self._curl: Curl | None = None
 
     def __enter__(self) -> Browser:
@@ -59,6 +59,14 @@ class Browser:
         if self._curl is not None:
             self._curl.close()
             self._curl = None
+
+    def configure(self, settings: RequestSettings) -> dict:
+        if settings.headers and settings.header_origin is None:
+            raise ValueError("Set a header origin when applying custom headers to an ongoing session.")
+        if settings.profile != self._settings.profile or settings.default_headers != self._settings.default_headers:
+            self.close()
+        self._settings = settings
+        return settings.summary()
 
     def _connection(self) -> Curl:
         if self._curl is not None:
@@ -84,15 +92,17 @@ class Browser:
 
     def _transfer(
         self, curl: Curl, url: str, method: str, body: bytes | None,
-        content_type: str, authorization: bytes | None, deadline: float, form_source: str | None,
+        content_type: str, authorization: bytes | None, deadline: float,
+        form_source: str | None, overrides: HeaderLines,
     ) -> tuple[int, str, dict[str, str], bytes]:
         time_left = int((deadline - monotonic()) * 1000)
         if time_left <= 0:
             raise BrowserError("HTTP request timed out.")
         # Reset request options while retaining libcurl's cookies and connections.
         curl.reset()
-        if curl.impersonate(DEFAULT_CHROME):
-            raise BrowserError("libcurl could not enable its Chrome profile.")
+        target = self._settings.target
+        if target is not None and curl.impersonate(target, self._settings.default_headers):
+            raise BrowserError(f"libcurl could not enable the {self._settings.profile} profile.")
         curl.setopt(CurlOpt.PROTOCOLS_STR, b"http,https")
         curl.setopt(CurlOpt.CONNECTTIMEOUT_MS, min(8000, time_left))
         curl.setopt(CurlOpt.TIMEOUT_MS, time_left)
@@ -101,12 +111,14 @@ class Browser:
         curl.setopt(CurlOpt.COOKIEFILE, b"")
         curl.setopt(CurlOpt.URL, url.encode("ascii"))
 
-        request_headers = [authorization] if authorization else []
+        generated: dict[str, bytes] = {}
+        if authorization is not None:
+            generated["authorization"] = authorization
         if form_source is not None:
             source = urlsplit(form_source)
-            request_headers.append(f"Origin: {source.scheme}://{source.netloc}".encode("ascii"))
+            generated["origin"] = f"Origin: {source.scheme}://{source.netloc}".encode("ascii")
             if origin(form_source) == origin(url):
-                request_headers.append(f"Referer: {urldefrag(form_source).url}".encode("ascii"))
+                generated["referer"] = f"Referer: {urldefrag(form_source).url}".encode("ascii")
         if method == "HEAD":
             curl.setopt(CurlOpt.NOBODY, 1)
         elif body is not None or method in {"POST", "PUT", "PATCH"}:
@@ -114,9 +126,12 @@ class Browser:
             curl.setopt(CurlOpt.POSTFIELDSIZE, len(data))
             curl.setopt(CurlOpt.POSTFIELDS, data)
             if content_type:
-                request_headers.append(f"Content-Type: {content_type}".encode("ascii"))
+                generated["content-type"] = f"Content-Type: {content_type}".encode("ascii")
         if method != "GET":
             curl.setopt(CurlOpt.CUSTOMREQUEST, method.encode("ascii"))
+        for name, _ in overrides:
+            generated.pop(name, None)
+        request_headers = [*generated.values(), *(wire for _, wire in overrides)]
         if request_headers:
             curl.setopt(CurlOpt.HTTPHEADER, request_headers)
 
@@ -167,33 +182,43 @@ class Browser:
             raise BrowserError(f"HTTP method must be one of {', '.join(_METHODS)}.")
         if method in {"GET", "HEAD"} and body is not None:
             raise BrowserError("GET and HEAD take parameters in the URL.")
-        authorization = _bearer(url) if authenticated else None
         initial_origin = origin(url)
+        scope = self._settings.header_origin
+        custom = self._settings.headers if scope is None or origin(scope) == initial_origin else ()
+        custom_names = {name for name, _ in custom}
+        if authenticated and custom_names & {"authorization", "host"}:
+            raise BrowserError("Use either the managed API token or a custom Authorization or Host header.")
+        authorization = _bearer(url) if authenticated else None
+        isolate = "host" in custom_names
         deadline = monotonic() + 20
 
         try:
-            curl = self._connection()
-            for hop in range(11):
-                status, media_type, headers, response = self._transfer(
-                    curl, url, method, body, content_type, authorization, deadline, form_source if hop == 0 else None,
-                )
-                target = resolve_url(url, headers["location"]) if status in _REDIRECTS and headers.get("location") else None
-                if target is None:
-                    break
-                next_method = method
-                if (status == 303 and method != "HEAD") or (status in {301, 302} and method == "POST"):
-                    next_method = "GET"
-                if origin(target) != initial_origin and (same_origin or authorization or next_method not in {"GET", "HEAD"}):
-                    break
-                if hop == 10:
-                    raise BrowserError("HTTP request exceeded 10 redirects.")
-                if next_method != method:
-                    body, content_type = None, ""
-                method, url = next_method, target
+            # libcurl uses a custom Host for cookie matching, so use a separate cookie jar for that request.
+            connection = closing(Curl()) if isolate else nullcontext(self._connection())
+            with connection as curl:
+                for hop in range(11):
+                    status, media_type, headers, response = self._transfer(
+                        curl, url, method, body, content_type, authorization, deadline,
+                        form_source if hop == 0 else None, custom if origin(url) == initial_origin else (),
+                    )
+                    target = resolve_url(url, headers["location"]) if status in _REDIRECTS and headers.get("location") else None
+                    if target is None:
+                        break
+                    next_method = method
+                    if (status == 303 and method != "HEAD") or (status in {301, 302} and method == "POST"):
+                        next_method = "GET"
+                    if origin(target) != initial_origin and (same_origin or authorization or next_method not in {"GET", "HEAD"}):
+                        break
+                    if hop == 10:
+                        raise BrowserError("HTTP request exceeded 10 redirects.")
+                    if next_method != method:
+                        body, content_type = None, ""
+                    method, url = next_method, target
 
-            effective_url = curl.getinfo(CurlInfo.EFFECTIVE_URL).decode("utf-8")
-            page = parse_page(http_url(effective_url), status, media_type, response, headers)
-            self.cookies = curl.getinfo(CurlInfo.COOKIELIST)
+                effective_url = curl.getinfo(CurlInfo.EFFECTIVE_URL).decode("utf-8")
+                page = parse_page(http_url(effective_url), status, media_type, response, headers)
+                if not isolate:
+                    self.cookies = curl.getinfo(CurlInfo.COOKIELIST)
         except CurlError as exc:
             self.close()
             raise BrowserError(f"HTTP request failed. {exc}") from exc

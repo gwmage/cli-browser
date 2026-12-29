@@ -2,8 +2,9 @@ import json
 from collections import deque
 from urllib.parse import urldefrag
 
-from .browser import Browser, BrowserError, origin
+from .browser import Browser, BrowserError
 from .page import Page, css_selector, document_base, http_url, resolve_url
+from .profiles import origin
 
 
 def _discovered_links(page: Page, link_selector, next_field: str | None) -> list[str]:

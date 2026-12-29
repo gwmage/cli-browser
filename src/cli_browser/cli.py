@@ -8,6 +8,7 @@ from .browser import BrowserError
 from .crawl import crawl_site
 from .forms import Fields, list_forms, submit_form
 from .page import clean_text
+from .profiles import DEFAULT_PROFILE, PROFILES, RequestSettings, available_profiles
 from .state import browser_session
 
 
@@ -15,8 +16,13 @@ def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="cli-browser", description="Browse HTTP pages in the terminal.")
     parser.add_argument("--session", type=Path, default=Path(".cli-browser.sqlite3"), help="Path to a session database.")
     parser.add_argument("--json", action="store_true", help="Write machine-readable JSON.")
+    parser.add_argument("--profile", "--preset", choices=PROFILES, default=DEFAULT_PROFILE, help="HTTP browser profile.")
+    parser.add_argument("-H", "--header", action="append", metavar="NAME: VALUE", help="Override a request header. Repeat to add more.")
+    parser.add_argument("--header-origin", help="Limit custom headers to this HTTP(S) origin.")
+    parser.add_argument("--no-default-headers", action="store_true", help="Use the profile without its browser headers.")
     commands = parser.add_subparsers(dest="command", required=True)
 
+    commands.add_parser("profiles", help="List available browser profiles.")
     commands.add_parser("open", help="Open an HTTP or HTTPS page.").add_argument("url")
     commands.add_parser("click", help="Follow a link from the current page.").add_argument("ref")
     commands.add_parser("back", help="Return to the previous page.")
@@ -86,8 +92,11 @@ def _request_payload(args: argparse.Namespace):
     return json.loads(args.data) if args.data is not None else None
 
 
-def _run(args: argparse.Namespace) -> dict:
-    with browser_session(args.session) as browser:
+def _run(args: argparse.Namespace, settings: RequestSettings) -> dict:
+    if args.command == "profiles":
+        return available_profiles()
+
+    with browser_session(args.session, settings=settings) as browser:
         match args.command:
             case "open":
                 return browser.open(args.url).snapshot()
@@ -159,23 +168,24 @@ def _display(result: dict) -> None:
 
 def main(argv: list[str] | None = None) -> int:
     args = _parser().parse_args(argv)
-    if args.command == "mcp":
-        try:
-            from .mcp_server import serve
-        except ModuleNotFoundError as exc:
-            if exc.name != "mcp":
-                raise
-            print('Install the MCP extra with pip install -e ".[mcp]".', file=sys.stderr)
-            return 1
-        serve()
-        return 0
-
-    for stream in (sys.stdout, sys.stderr):
-        if hasattr(stream, "reconfigure"):
-            stream.reconfigure(encoding="utf-8", errors="backslashreplace")
+    if args.command != "mcp":
+        for stream in (sys.stdout, sys.stderr):
+            if hasattr(stream, "reconfigure"):
+                stream.reconfigure(encoding="utf-8", errors="backslashreplace")
 
     try:
-        result = _run(args)
+        settings = RequestSettings.create(args.profile, args.header, not args.no_default_headers, args.header_origin)
+        if args.command == "mcp":
+            try:
+                from .mcp_server import serve
+            except ModuleNotFoundError as exc:
+                if exc.name != "mcp":
+                    raise
+                print('Install the MCP extra with pip install -e ".[mcp]".', file=sys.stderr)
+                return 1
+            serve(settings)
+            return 0
+        result = _run(args, settings)
     except (BrowserError, OSError, sqlite3.Error, ValueError) as exc:
         message = clean_text(str(exc))
         print(json.dumps({"error": message}, ensure_ascii=False) if args.json else message, file=sys.stderr)

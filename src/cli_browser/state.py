@@ -8,10 +8,11 @@ from pathlib import Path
 
 from .browser import Browser
 from .page import Link, Page
+from .profiles import RequestSettings
 
 
 @contextmanager
-def browser_session(path: Path) -> Iterator[Browser]:
+def browser_session(path: Path, *, settings: RequestSettings | None = None) -> Iterator[Browser]:
     # Reserve a fresh session file with user-only permissions on POSIX.
     os.close(os.open(path, os.O_CREAT | os.O_RDWR, 0o600))
     with closing(sqlite3.connect(path, timeout=30)) as db, db:
@@ -27,7 +28,7 @@ def browser_session(path: Path) -> Iterator[Browser]:
         ] if row else []
         cookies = [bytes.fromhex(cookie) for cookie in json.loads(row[1])] if row else []
 
-        with Browser(pages, cookies) as browser:
+        with Browser(pages, cookies, settings=settings) as browser:
             yield browser
             if browser.pages != pages or browser.cookies != cookies:
                 db.execute(

@@ -28,6 +28,21 @@ CLI만 쓰려면 설치 명령의 `".[mcp]"` 자리에 `.`을 넣습니다.
 
 CLI는 작업 디렉터리의 `.cli-browser.sqlite3`에 쿠키와 최근 방문 페이지를 저장합니다. 여러 작업을 독립적으로 탐색하려면 각 호출에 `--session 작업이름.sqlite3`을 지정합니다. `reset`은 선택된 세션을 초기화합니다.
 
+## 브라우저 프로필과 요청 헤더
+
+`profiles`를 실행하면 설치된 `curl_cffi`의 프리셋을 볼 수 있습니다. `--profile`로 `chrome`, `firefox`, `safari`, `chrome-android`, `safari-ios`, `plain` 중 하나를 선택합니다. 기본값은 `chrome`입니다. 브라우저 프리셋은 해당 브라우저의 네트워크 설정과 기본 헤더를 적용합니다.
+
+```powershell
+& $browser profiles
+& $browser --profile firefox -H 'Accept-Language: ko-KR,ko;q=0.9' -H 'X-Client: cli-browser' open https://example.com
+& $browser --profile chrome-android -H 'Accept:' -H 'X-Empty;' open https://example.com
+& $browser --profile safari --no-default-headers -H 'User-Agent: my-client/1.0' open https://example.com
+```
+
+`-H '이름: 값'`은 요청 헤더를 추가하거나 같은 이름의 헤더를 덮어씁니다. 여러 헤더를 지정할 때는 `-H`를 반복합니다. `-H '이름:'`은 헤더를 제거하고, `-H '이름;'`은 빈 값을 보냅니다. `--no-default-headers`는 프리셋의 네트워크 설정을 유지하면서 프리셋 헤더를 끕니다. [libcurl 헤더 형식](https://curl.se/libcurl/c/CURLOPT_HTTPHEADER.html)
+
+CLI의 헤더 옵션은 해당 호출의 최초 요청과 같은 출처의 리다이렉트에 적용됩니다. `--header-origin https://example.com`을 지정하면 그 출처의 요청에만 적용됩니다. `Host`를 직접 지정한 요청은 별도의 쿠키 저장소를 사용합니다.
+
 ## 구조화된 페이지와 크롤링
 
 `select`는 현재 문서에서 CSS 선택자에 맞는 요소의 텍스트나 속성을 반환합니다. `crawl`은 같은 출처의 링크를 깊이순으로 따라가며 페이지마다 본문이나 선택한 요소를 수집합니다. 시작 페이지의 깊이는 0입니다.
@@ -67,6 +82,12 @@ codex mcp add cli-browser -- $browser mcp
 ```
 
 다른 MCP 클라이언트에서도 `command`를 실행 파일의 절대 경로로, `args`를 `["mcp"]`로 설정하면 됩니다. MCP 세션의 쿠키와 방문 기록은 MCP 프로세스가 살아 있는 동안 메모리에 유지됩니다.
+
+MCP에서는 `profiles`로 프리셋을 확인하고 `configure`로 이후 요청의 프로필과 헤더를 한 번에 설정합니다. 사용자 지정 헤더를 설정할 때는 `header_origin`에 전송할 출처를 지정합니다. `configure`를 인자 없이 호출하면 기본 Chrome 설정이 적용됩니다.
+
+```json
+{"profile":"safari-ios","headers":["Accept-Language: ko-KR,ko;q=0.9"],"header_origin":"https://example.com"}
+```
 
 ## 지원 범위
 

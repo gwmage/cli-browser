@@ -8,6 +8,7 @@ from urllib.parse import parse_qs
 from cli_browser.browser import Browser, BrowserError
 from cli_browser.crawl import crawl_site
 from cli_browser.forms import list_forms, submit_form
+from cli_browser.profiles import RequestSettings
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -47,6 +48,14 @@ class Handler(BaseHTTPRequestHandler):
             self.respond(200, '{"paging":{"next":"/pages/2"}}', "application/json")
         elif self.path == "/pages/2":
             self.respond(200, '{"paging":{}}', "application/json")
+        elif self.path == "/headers":
+            names = {name.lower() for name in self.headers.keys()}
+            received = {name: self.headers.get_all(name) for name in names}
+            self.respond(200, json.dumps(received), "application/json")
+        elif self.path == "/headers-next":
+            self.respond(302, Location="/headers")
+        elif self.path == "/headers-external":
+            self.respond(302, Location=self.server.external_url.rsplit("/", 1)[0] + "/headers")
         else:
             self.handle_api()
 
@@ -148,3 +157,46 @@ class HttpWorkflowTests(unittest.TestCase):
         self.assertEqual(self.external.external_hits, [])
         with self.assertRaisesRegex(BrowserError, "outside the configured API origin"):
             self.browser.request("GET", self.server.external_url, authenticated=True)
+
+    def test_browser_presets_and_custom_headers_reach_server(self):
+        for profile, marker in {
+            "chrome": "Chrome/", "firefox": "Firefox/", "safari": "Macintosh",
+            "chrome-android": "Android", "safari-ios": "iPhone",
+        }.items():
+            with self.subTest(profile=profile), Browser(settings=RequestSettings.create(profile)) as browser:
+                received = json.loads(browser.open(self.base + "/headers").text)
+                self.assertIn(marker, received["user-agent"][0])
+
+        custom = RequestSettings.create("chrome", ["uSeR-aGeNt: client-test", "Accept:", "X-Empty;",
+                                                    "X-Repeat: one", "x-repeat: two"])
+        with Browser(settings=custom) as browser:
+            received = json.loads(browser.open(self.base + "/headers-next").text)
+            self.assertEqual(received["user-agent"], ["client-test"])
+            self.assertNotIn("accept", received)
+            self.assertEqual(received["x-empty"], [""])
+            self.assertEqual(received["x-repeat"], ["one", "two"])
+
+        for settings in (RequestSettings.create("plain"), RequestSettings.create("chrome", default_headers=False)):
+            with Browser(settings=settings) as browser:
+                self.assertNotIn("user-agent", json.loads(browser.open(self.base + "/headers").text))
+
+    def test_custom_headers_are_origin_bound_and_host_uses_a_separate_cookie_jar(self):
+        self.browser.open(self.base)
+        self.browser.configure(RequestSettings.create(
+            "firefox", ["Authorization: Bearer fake", "X-API-Key: local-key"], header_origin=self.base,
+        ))
+        received = json.loads(self.browser.open(self.base + "/headers-next").text)
+        self.assertEqual(received["x-api-key"], ["local-key"])
+        cross_origin = json.loads(self.browser.open(self.base + "/headers-external").text)
+        self.assertNotIn("x-api-key", cross_origin)
+        self.assertNotIn("authorization", cross_origin)
+
+        host = RequestSettings.create("plain", ["Host: 127.0.0.1"], header_origin=self.base)
+        self.browser.configure(host)
+        altered_host = json.loads(self.browser.open(self.base + "/headers").text)
+        self.assertEqual(altered_host["host"], ["127.0.0.1"])
+        self.assertNotIn("cookie", altered_host)
+
+        self.browser.configure(RequestSettings.create("plain"))
+        restored = json.loads(self.browser.open(self.base + "/headers").text)
+        self.assertEqual(restored["cookie"], ["session=active"])
