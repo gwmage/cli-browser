@@ -93,19 +93,30 @@ class WindowsDesktop:
         return {"updated": True}
 
 
-def run_desktop(executables: list[Path], steps: list[dict]) -> dict:
+def run_desktop(executables: list[Path], steps: list[dict], bundles: list[str] | None = None) -> dict:
     if not isinstance(steps, list) or not 1 <= len(steps) <= 100:
         raise DesktopError("Supply a JSON array with 1 to 100 desktop actions.")
     try:
-        desktop = WindowsDesktop(executables)
+        if sys.platform == "darwin":
+            from .mac_desktop import MacDesktop
+
+            if executables:
+                raise DesktopError("Use --allow-bundle for macOS applications.")
+            desktop = MacDesktop(bundles or [])
+        elif sys.platform == "win32":
+            if bundles:
+                raise DesktopError("Use --allow-app for Windows applications.")
+            desktop = WindowsDesktop(executables)
+        else:
+            raise DesktopError("Desktop control is available on Windows and macOS.")
         return {"results": [desktop.step(step) for step in steps]}
     except DesktopError:
         raise
     except Exception as exc:
-        raise DesktopError(f"Windows UI Automation could not complete the action ({type(exc).__name__}).") from None
+        raise DesktopError(f"Desktop automation could not complete the action ({type(exc).__name__}).") from None
 
 
-def desktop_cli(executables: list[Path], script: Path | None) -> int:
+def desktop_cli(executables: list[Path], script: Path | None, bundles: list[str] | None = None) -> int:
     raw = script.read_text(encoding="utf-8-sig") if script else sys.stdin.buffer.read().decode("utf-8-sig")
-    print(json.dumps(run_desktop(executables, json.loads(raw)), ensure_ascii=True))
+    print(json.dumps(run_desktop(executables, json.loads(raw), bundles), ensure_ascii=True))
     return 0

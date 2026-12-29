@@ -28,6 +28,8 @@ class Workspace:
             db.execute("CREATE TABLE IF NOT EXISTS memory_vectors (name TEXT, model TEXT, fingerprint TEXT, "
                        "vectors TEXT, PRIMARY KEY (name, model))")
             db.execute("CREATE TABLE IF NOT EXISTS routines (name TEXT PRIMARY KEY, body TEXT, due INTEGER)")
+            db.execute("CREATE TABLE IF NOT EXISTS sync_state (remote TEXT PRIMARY KEY, snapshot TEXT NOT NULL)")
+            db.execute("CREATE TABLE IF NOT EXISTS messenger_events (event TEXT PRIMARY KEY, task_id TEXT NOT NULL)")
 
     @contextmanager
     def _db(self, *, write: bool = False):
@@ -64,6 +66,15 @@ class Workspace:
         with self._db(write=True) as db:
             self._save(db, task)
         return task
+
+    def create_for_event(self, event: str, prompt: str, config: dict) -> dict | None:
+        with self._db(write=True) as db:
+            if db.execute("SELECT 1 FROM messenger_events WHERE event = ?", (event,)).fetchone():
+                return None
+            task = self._new(prompt, config)
+            self._save(db, task)
+            db.execute("INSERT INTO messenger_events VALUES (?, ?)", (event, task["id"]))
+            return task
 
     def task(self, task_id: str) -> dict:
         with self._db() as db:

@@ -14,7 +14,7 @@ from .profiles import origin
 
 _ACTIONS = (
     "open", "tabs", "focus", "close_tab", "snapshot", "select", "click", "fill", "press", "choose",
-    "wait", "evaluate", "back", "forward", "reload", "screenshot", "upload", "download", "save_storage", "login",
+    "wait", "evaluate", "back", "forward", "reload", "screenshot", "upload", "download", "save_storage", "login", "otp",
 )
 
 
@@ -274,17 +274,27 @@ class Chromium:
     async def _do_login(
         self, label: str, username_selector: str, password_selector: str, submit_selector: str, tab: str | None = None,
     ) -> dict:
-        if not self.vault:
-            raise ChromiumError("Enable the optional vault to use a saved login in Chromium.")
-        from playwright.async_api import Error
-
         from .vault import read_login
+
+        def fields(url):
+            username, password = read_login(url, label)
+            return [(username_selector, username, False), (password_selector, password, True)]
+
+        return await self._saved_form(tab, submit_selector, fields)
+
+    async def _do_otp(self, label: str, code_selector: str, submit_selector: str, tab: str | None = None) -> dict:
+        from .otp import read_code
+
+        return await self._saved_form(tab, submit_selector, lambda url: [(code_selector, read_code(url, label)["code"], True)])
+
+    async def _saved_form(self, tab: str | None, submit_selector: str, fields: Callable) -> dict:
+        if not self.vault:
+            raise ChromiumError("Enable the optional vault to use saved credentials in Chromium.")
+        from playwright.async_api import Error
 
         page = self._page(tab)
         source = origin(http_url(page.url))
-        user_field = page.locator(username_selector)
-        password_field = page.locator(password_selector)
-        filled = False
+        secrets = []
         try:
             if origin(page.url) != source:
                 raise ChromiumError("The page changed origin before login.")
@@ -299,10 +309,10 @@ class Chromium:
             }""")
             if origin(expected_origin) != source:
                 raise ChromiumError("The page changed origin before login.")
-            username, password = await asyncio.to_thread(read_login, expected_origin, label)
-            for field, value in ((user_field, username), (password_field, password)):
-                if field is password_field:
-                    filled = True
+            for selector, value, secret in await asyncio.to_thread(fields, expected_origin):
+                field = page.locator(selector)
+                if secret:
+                    secrets.append(field)
                 await field.evaluate("""(el, {value, expected}) => {
                     if (el.ownerDocument.defaultView.location.origin !== expected) throw Error('Origin changed');
                     if (!(el instanceof HTMLInputElement)) throw Error('Expected an input');
@@ -320,13 +330,14 @@ class Chromium:
                 el.click();
             }""", expected_origin)
         except Error:
-            raise ChromiumError("The saved login could not be submitted. Check the tab and form selectors.") from None
+            raise ChromiumError("The saved credentials could not be submitted. Check the tab and form selectors.") from None
         finally:
-            try:
-                if filled and origin(page.url) == source:
-                    await password_field.evaluate("el => { el.value = ''; }", timeout=500)
-            except Error:
-                pass
+            for field in secrets:
+                try:
+                    if origin(page.url) == source:
+                        await field.evaluate("el => { el.value = ''; }", timeout=500)
+                except Error:
+                    pass
         return {"submitted": True, "url": page.url}
 
 

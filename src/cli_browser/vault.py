@@ -43,6 +43,15 @@ def read_login(url: str, label: str) -> tuple[str, str]:
     return value["username"], value["password"]
 
 
+def _prompt_secret(prompt: str) -> str:
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", GetPassWarning)
+            return getpass(prompt)
+    except GetPassWarning as exc:
+        raise VaultError("Use an interactive terminal to enter the secret securely.") from exc
+
+
 def add_vault_commands(commands) -> None:
     vault = commands.add_parser("vault", help="Manage origin-bound browser logins in the operating-system keyring.")
     actions = vault.add_subparsers(dest="action", required=True)
@@ -62,12 +71,7 @@ def vault_command(args) -> dict:
     if args.action == "set":
         if exists and not args.replace:
             raise VaultError("This login already exists. Use --replace to update it.")
-        try:
-            with warnings.catch_warnings():
-                warnings.simplefilter("error", GetPassWarning)
-                password = getpass("Password: ")
-        except GetPassWarning as exc:
-            raise VaultError("Use an interactive terminal to enter the password securely.") from exc
+        password = _prompt_secret("Password: ")
         if not password:
             raise VaultError("Enter a non-empty password.")
         backend.set_password(service, args.label, json.dumps({"username": args.username, "password": password}))

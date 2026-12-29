@@ -26,13 +26,16 @@ def serve(
     settings: RequestSettings | None = None, *, chromium: bool = False,
     profile_dir: Path | None = None, storage_state: Path | None = None, workspace_dir: Path | None = None,
     http_port: int | None = None, vault: bool = False, desktop_apps: list[Path] | None = None,
+    desktop_bundles: list[str] | None = None,
 ) -> None:
     runtime = None
     if chromium:
         from .chromium import Chromium
 
         runtime = Chromium(profile_dir, storage_state, file_path=mcp_file, vault=vault)
-    desktop_executor = ThreadPoolExecutor(max_workers=1) if desktop_apps else None
+    if desktop_apps and desktop_bundles:
+        raise ValueError("Choose Windows executables or macOS bundle IDs for desktop control.")
+    desktop_executor = ThreadPoolExecutor(max_workers=1) if desktop_apps or desktop_bundles else None
 
     @asynccontextmanager
     async def lifespan(_server):
@@ -187,7 +190,7 @@ def serve(
             async def chromium_run(steps: list[dict[str, Any]]) -> dict[str, Any]:
                 """Control live Chromium tabs. Actions include open, tabs, focus, close_tab, snapshot, select,
                 click, fill, press, choose, wait, evaluate, back, forward, reload, screenshot, upload, download,
-                save_storage, and login when the vault is enabled. Each step uses an action key and its arguments.
+                save_storage, login, and otp. Saved passwords and TOTP require the vault to be enabled.
                 """
                 async with chromium_lock:
                     return await run_script(runtime, steps)
@@ -205,8 +208,10 @@ def serve(
 
             @server.tool(structured_output=True, annotations=ToolAnnotations(destructiveHint=True))
             async def desktop_run(steps: list[dict[str, Any]]) -> dict[str, Any]:
-                """Control explicitly approved Windows apps using windows, inspect, invoke, and set_text actions."""
-                return await asyncio.get_running_loop().run_in_executor(desktop_executor, run_desktop, desktop_apps, steps)
+                """Control explicitly approved Windows or macOS apps using windows, inspect, invoke, and set_text."""
+                return await asyncio.get_running_loop().run_in_executor(
+                    desktop_executor, run_desktop, desktop_apps or [], steps, desktop_bundles,
+                )
 
         if workspace_dir is not None:
             from .agent import agent_config, run_task

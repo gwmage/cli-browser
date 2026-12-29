@@ -158,6 +158,59 @@ $env:PLAYWRIGHT_BROWSERS_PATH = Join-Path (Get-Location) '.playwright'
 
 Windows에서 `[desktop]`을 설치하면 `desktop --allow-app 실행파일경로 --file steps.json`으로 지정한 앱의 열린 창을 조작할 수 있습니다. `windows`로 창 핸들을 확인하고 `inspect`로 UI Automation 컨트롤을 확인합니다. `invoke`는 컨트롤을 실행하고 `set_text`는 텍스트 필드에 입력합니다. MCP에서도 `--desktop-app 실행파일경로`를 지정한 경우에만 `desktop_run`을 사용할 수 있습니다. [Windows UI Automation 연동](https://github.com/pywinauto/pywinauto) · [운영체제 키링](https://keyring.readthedocs.io/en/stable/)
 
+macOS에서는 Accessibility 권한을 CLI를 실행하는 앱에 부여한 뒤 `--allow-bundle`로 허용할 앱의 번들 ID를 지정합니다. `windows`, `inspect`, `invoke`, `set_text` 동작을 사용합니다. MCP에서는 `--desktop-bundle`을 지정합니다. [Apple 접근성 권한 API](https://developer.apple.com/documentation/applicationservices/1460720-axisprocesstrusted)
+
+```sh
+printf '%s\n' '[{"action":"windows"}]' | cli-browser desktop --allow-bundle com.apple.TextEdit
+cli-browser mcp --desktop-bundle com.apple.TextEdit
+```
+
+## 패스키와 TOTP
+
+`[vault]`를 설치한 뒤 `otp set`으로 계정의 TOTP 설정 URI나 Base32 비밀을 등록할 수 있습니다. 입력은 단말에서 숨기고 비밀은 운영체제 키링에 저장합니다. `otp code`로 현재 코드와 남은 시간을 확인합니다. 선택형 Chromium의 Vault를 켠 경우 `otp` 동작에 `label`, `code_selector`, `submit_selector`를 넘기면 등록한 출처의 폼에 코드를 입력하고 제출합니다. [PyOTP 문서](https://pypi.org/project/PyOTP/)
+
+```powershell
+& $browser otp set https://example.com work
+& $browser --json otp code https://example.com work
+```
+
+`passkey register`와 `passkey authenticate`는 사이트 서버가 발급한 WebAuthn 옵션 JSON을 사용합니다. Windows의 기본값은 시스템 WebAuthn이고, `--backend usb`를 지정하면 FIDO2 보안 키를 사용합니다. 생성된 응답 JSON은 원래 사이트 서버에 제출할 수 있습니다. 보안 키의 검색 가능한 자격 증명은 `passkey list`로 확인하고, 삭제하려면 `passkey remove`에 RP ID, 자격 증명 ID, `--confirm`을 지정합니다. [WebAuthn 클라이언트 문서](https://developers.yubico.com/python-fido2/API_Documentation/autoapi/fido2/client/index.html) · [보안 키 자격 증명 관리](https://developers.yubico.com/python-fido2/API_Documentation/autoapi/fido2/ctap2/credman/index.html)
+
+```powershell
+& $browser passkey devices
+& $browser passkey register https://example.com --options registration-options.json --output registration-response.json
+& $browser passkey authenticate https://example.com --options auth-options.json --output auth-response.json
+```
+
+## 기기 동기화
+
+`[sync]`를 설치한 뒤 같은 `CLI_BROWSER_SYNC_KEY`를 사용할 기기마다 설정하고, 강한 ETag와 조건부 PUT을 지원하는 WebDAV 파일 주소를 사용합니다. 인증은 `CLI_BROWSER_SYNC_USER`와 `CLI_BROWSER_SYNC_PASSWORD` 또는 `CLI_BROWSER_SYNC_TOKEN`으로 설정합니다. 메모리와 루틴 정의는 암호화한 뒤 전송합니다. 가져온 루틴은 수신 기기에서 일시중지 상태로 등록되며, 기기마다 실행 여부를 설정할 수 있습니다.
+
+```powershell
+& $browser --json sync key
+& $browser --json sync run https://dav.example.test/cli-browser.enc
+```
+
+`sync watch`는 실행 중인 CLI에서 주기적으로 동기화합니다. 같은 항목을 양쪽에서 다르게 편집한 경우 충돌 항목을 반환합니다. `--prefer local` 또는 `--prefer remote`로 충돌 항목에 적용할 쪽을 선택할 수 있습니다. [HTTP 조건부 요청](https://www.rfc-editor.org/rfc/rfc9110.html#name-conditional-requests)
+
+## 메신저 연동
+
+`[messengers,agent]`를 설치하고 `OPENAI_API_KEY`, `OPENAI_MODEL`, 해당 봇 자격 증명을 설정합니다. `/browser` 명령 뒤에 작업을 보내면 허용한 사용자와 대화방의 요청만 에이전트 작업으로 등록하고 결과를 돌려줍니다. 메신저에서 Chromium이나 쓰기 동작을 허용할 때는 다른 에이전트 명령과 같은 `--chromium`, `--allow-write`를 지정합니다.
+
+| 서비스 | 환경 변수 | 봇 설정 |
+| --- | --- | --- |
+| Telegram | `CLI_BROWSER_TELEGRAM_TOKEN` | 봇의 `/browser` 메시지를 long polling으로 받습니다. |
+| Slack | `CLI_BROWSER_SLACK_BOT_TOKEN`, `CLI_BROWSER_SLACK_APP_TOKEN` | Socket Mode와 `/browser` 슬래시 명령을 설정합니다. |
+| Discord | `CLI_BROWSER_DISCORD_TOKEN` | 애플리케이션 명령을 허용한 뒤 `/browser`를 등록합니다. `--discord-guild`로 한 서버를 지정할 수 있습니다. |
+
+```powershell
+& $browser messenger telegram --allow-user 123456 --allow-channel=-100123456
+& $browser messenger slack --allow-user U012345 --allow-channel C012345
+& $browser messenger discord --allow-user 123456 --allow-channel 234567 --discord-guild 345678
+```
+
+[Telegram Bot API](https://core.telegram.org/bots/api) · [Slack Socket Mode](https://docs.slack.dev/tools/bolt-python/concepts/socket-mode/) · [Discord 애플리케이션 명령](https://discordpy.readthedocs.io/en/stable/interactions/api.html)
+
 ## 원격 MCP
 
 `mcp --workspace-tools`를 지정하면 저장된 작업 실행·상태 확인·중단·재개와 메모리 검색을 MCP에 노출합니다. `mcp --http-port 8765`는 로컬 루프백 `http://127.0.0.1:8765/mcp`에서 Streamable HTTP를 제공합니다. `CLI_BROWSER_REMOTE_TOKEN`에 32자 이상의 비공개 토큰을 설정하고, 클라이언트에서 Bearer 인증을 사용합니다. 다른 컴퓨터에서는 SSH의 로컬 포트 포워딩으로 같은 호스트의 세션과 작업 공간을 제어할 수 있습니다. [MCP 전송 사양](https://modelcontextprotocol.io/specification/2025-06-18/basic/transports)

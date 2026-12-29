@@ -16,6 +16,10 @@ _JSON_CONTROLS = {code: f"\\u{code:04x}" for code in range(0x7F, 0xA0)}
 
 
 def _parser() -> argparse.ArgumentParser:
+    from .messengers import add_messenger_commands
+    from .otp import add_otp_commands
+    from .passkeys import add_passkey_commands
+    from .sync import add_sync_commands
     from .task_cli import add_task_commands
     from .vault import add_vault_commands
 
@@ -101,8 +105,10 @@ def _parser() -> argparse.ArgumentParser:
     chromium.add_argument("--storage-state", type=Path, help="Initialize an ephemeral context from a saved Playwright state.")
     chromium.add_argument("--vault", action="store_true", help="Allow Chromium to use saved origin-bound logins.")
 
-    desktop = commands.add_parser("desktop", help="Control approved Windows applications through UI Automation.")
-    desktop.add_argument("--allow-app", type=Path, action="append", required=True, metavar="EXE")
+    desktop = commands.add_parser("desktop", help="Control approved Windows or macOS applications.")
+    allowed = desktop.add_mutually_exclusive_group(required=True)
+    allowed.add_argument("--allow-app", type=Path, action="append", metavar="EXE")
+    allowed.add_argument("--allow-bundle", action="append", metavar="BUNDLE_ID")
     desktop.add_argument("--file", type=Path, help="Read a JSON array of desktop actions.")
 
     mcp = commands.add_parser("mcp", help="Serve the browser tools via MCP over stdio.")
@@ -111,6 +117,7 @@ def _parser() -> argparse.ArgumentParser:
     mcp.add_argument("--chromium-storage-state", type=Path)
     mcp.add_argument("--chromium-vault", action="store_true")
     mcp.add_argument("--desktop-app", type=Path, action="append", metavar="EXE", help="Allow control of a Windows application.")
+    mcp.add_argument("--desktop-bundle", action="append", metavar="BUNDLE_ID", help="Allow control of a macOS application.")
     mcp.add_argument("--workspace-tools", action="store_true", help="Expose workspace tasks and memory over MCP.")
     mcp.add_argument("--http-port", type=int, help="Serve authenticated Streamable HTTP on loopback instead of stdio.")
     remote = commands.add_parser("remote", help="List or call tools on an authenticated remote MCP host.")
@@ -119,6 +126,10 @@ def _parser() -> argparse.ArgumentParser:
     remote.add_argument("--args-file", type=Path, help="Read a tool's arguments from a JSON object file.")
     add_task_commands(commands)
     add_vault_commands(commands)
+    add_otp_commands(commands)
+    add_passkey_commands(commands)
+    add_sync_commands(commands)
+    add_messenger_commands(commands)
     return parser
 
 
@@ -262,8 +273,12 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "desktop":
             from .desktop import desktop_cli
 
-            return desktop_cli(args.allow_app, args.file)
+            return desktop_cli(args.allow_app or [], args.file, args.allow_bundle)
         settings = RequestSettings.create(args.profile, args.header, not args.no_default_headers, args.header_origin)
+        if args.command == "messenger":
+            from .messengers import messenger_command
+
+            return messenger_command(args, settings)
         if args.command == "mcp":
             try:
                 from .mcp_server import serve
@@ -276,7 +291,8 @@ def main(argv: list[str] | None = None) -> int:
                 raise ValueError("Specify mcp --chromium before adding its profile, storage state, or vault settings.")
             serve(settings, chromium=args.chromium, profile_dir=args.chromium_profile_dir,
                   storage_state=args.chromium_storage_state, workspace_dir=args.workspace if args.workspace_tools else None,
-                  http_port=args.http_port, vault=args.chromium_vault, desktop_apps=args.desktop_app)
+                  http_port=args.http_port, vault=args.chromium_vault, desktop_apps=args.desktop_app,
+                  desktop_bundles=args.desktop_bundle)
             return 0
         if args.command == "remote":
             import asyncio
@@ -289,6 +305,18 @@ def main(argv: list[str] | None = None) -> int:
             from .vault import vault_command
 
             result = vault_command(args)
+        elif args.command == "otp":
+            from .otp import otp_command
+
+            result = otp_command(args)
+        elif args.command == "passkey":
+            from .passkeys import passkey_command
+
+            result = passkey_command(args)
+        elif args.command == "sync":
+            from .sync import sync_command
+
+            result = sync_command(args)
         else:
             result = run_task_command(args, settings) if args.command in TASK_COMMANDS else _run(args, settings)
     except KeyboardInterrupt:
@@ -307,5 +335,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "exec" or (args.command == "session" and args.action == "resume"):
         return 0 if result["status"] == "completed" else 1
     if args.command == "remote" and result.get("isError"):
+        return 1
+    if args.command == "sync" and result.get("status") == "conflict":
         return 1
     return 0

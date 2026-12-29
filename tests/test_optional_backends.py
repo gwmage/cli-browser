@@ -92,6 +92,13 @@ class OptionalBackendTests(unittest.TestCase):
                         await chromium.step({"action": "wait", "selector": "h1"})
                     self.assertEqual(server.posted, b"user=fixture&password=fake-password")
                     await chromium.step({"action": "open", "url": origin, "tab": tab})
+                    with patch("cli_browser.otp.read_code", return_value={"code": "123456"}):
+                        result = await chromium.step({"action": "otp", "label": "fixture", "code_selector": "#password",
+                                                      "submit_selector": "#submit"})
+                        await chromium.step({"action": "wait", "selector": "h1"})
+                    self.assertEqual(server.posted, b"user=&password=123456")
+                    self.assertNotIn("123456", str(result))
+                    await chromium.step({"action": "open", "url": origin, "tab": tab})
                     await chromium.step({"action": "evaluate", "script": "document.forms[0].action = 'https://example.test/'"})
                     with self.assertRaises(ChromiumError):
                         await chromium.step({"action": "login", "label": "fixture", "username_selector": "#username",
