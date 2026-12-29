@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import re
 from dataclasses import asdict, dataclass, field
 from email.message import Message
@@ -97,15 +98,17 @@ class Page:
     links: list[Link]
     markup: str = field(default="", repr=False)
     headers: dict[str, str] = field(default_factory=dict)
+    json_source: str | None = field(default=None, repr=False)
 
     def document(self) -> BeautifulSoup:
         return BeautifulSoup(self.markup, "html.parser")
 
-    def select(self, selector: str, attribute: str | None = None, limit: int = 20) -> dict:
-        if not 1 <= limit <= 100:
-            raise ValueError("Selection limit must be between 1 and 100.")
+    def select(self, selector: str, attribute: str | None = None, limit: int = 20, offset: int = 0) -> dict:
+        if not 1 <= limit <= 100 or offset < 0:
+            raise ValueError("Selection expects a non-negative offset and a limit between 1 and 100.")
         matches = []
-        for element in css_selector(selector).select(self.document(), limit=limit + 1):
+        elements = css_selector(selector).iselect(self.document())
+        for element in islice(elements, offset, offset + limit + 1):
             value = element.get(attribute) if attribute else element.get_text(" ", strip=True)
             if isinstance(value, list):
                 value = " ".join(value)
@@ -116,7 +119,48 @@ class Page:
                 "value": value[:2000] if value is not None else None,
                 "truncated": value is not None and len(value) > 2000,
             })
-        return {"url": self.url, "selector": selector, "elements": matches[:limit], "has_more": len(matches) > limit}
+        has_more = len(matches) > limit
+        return {
+            "url": self.url, "selector": selector, "elements": matches[:limit], "has_more": has_more,
+            "next_offset": offset + limit if has_more else None,
+        }
+
+    def json_document(self):
+        def invalid(token: str):
+            raise ValueError(f"Invalid JSON constant {token}.")
+
+        try:
+            return json.loads(self.json_source if self.json_source is not None else self.text, parse_constant=invalid)
+        except (ValueError, RecursionError) as exc:
+            raise ValueError("The current response does not contain valid JSON.") from exc
+
+    def json_value(self, pointer: str = "", offset: int = 0, limit: int = 50) -> dict:
+        if offset < 0 or not 1 <= limit <= 100:
+            raise ValueError("JSON extraction expects a non-negative offset and a limit between 1 and 100.")
+        if pointer and (not pointer.startswith("/") or re.search(r"~(?![01])", pointer)):
+            raise ValueError("Use a JSON Pointer like /data/0 or an empty pointer for the root.")
+
+        value = self.json_document()
+        try:
+            for part in pointer.split("/")[1:]:
+                key = part.replace("~1", "/").replace("~0", "~")
+                if isinstance(value, dict):
+                    value = value[key]
+                elif isinstance(value, list) and re.fullmatch(r"0|[1-9][0-9]*", key):
+                    value = value[int(key)]
+                else:
+                    raise KeyError(key)
+        except (KeyError, IndexError, ValueError) as exc:
+            raise ValueError(f"JSON pointer {pointer!r} does not exist.") from exc
+
+        end = offset + limit
+        next_offset = None
+        if isinstance(value, (dict, list)):
+            next_offset = end if end < len(value) else None
+            value = dict(islice(value.items(), offset, end)) if isinstance(value, dict) else value[offset:end]
+        elif offset:
+            raise ValueError("A scalar JSON value has no offset.")
+        return {"url": self.url, "pointer": pointer, "value": value, "next_offset": next_offset}
 
     def snapshot(
         self,
@@ -178,7 +222,9 @@ def parse_page(
                 text = body.decode(charset or "utf-8", errors="replace")
             except LookupError:
                 text = body.decode("utf-8", errors="replace")
-        return Page(url, status, media_type, "", clean_text(text), [], headers=headers or {})
+        cleaned = clean_text(text)
+        json_source = text if text != cleaned and media_type.endswith(("/json", "+json")) else None
+        return Page(url, status, media_type, "", cleaned, [], headers=headers or {}, json_source=json_source)
 
     soup = BeautifulSoup(body, "html.parser", from_encoding=charset)
     title = clean_text(soup.title.get_text(" ", strip=True)) if soup.title else ""

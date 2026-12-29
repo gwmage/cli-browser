@@ -4,9 +4,11 @@ from bs4 import BeautifulSoup, Tag
 
 from .browser import Browser, BrowserError
 from .page import Page, document_base, resolve_url
+from .transfers import Multipart, Upload
 
 Fields = dict[str, str | list[str] | None]
 _ENCODING = "application/x-www-form-urlencoded"
+_MULTIPART = "multipart/form-data"
 
 
 def _disabled(control: Tag) -> bool:
@@ -89,6 +91,8 @@ def list_forms(page: Page) -> dict:
                 info["options"] = [option.get("value", option.get_text(" ", strip=True)) for option in _options(item)]
             elif kind in {"checkbox", "radio"}:
                 info["value"] = item.get("value", "on")
+            elif kind == "file":
+                info.update(accept=item.get("accept"), multiple=item.has_attr("multiple"))
             fields.append(info)
         buttons = []
         for ref, button in _buttons(controls).items():
@@ -100,7 +104,9 @@ def list_forms(page: Page) -> dict:
     return {"url": page.url, "forms": forms}
 
 
-def submit_form(browser: Browser, ref: str, fields: Fields, submitter: str | None = None) -> Page:
+def submit_form(
+    browser: Browser, ref: str, fields: Fields, submitter: str | None = None, *, files: list[Upload] | None = None,
+) -> Page:
     page = browser.page
     document = page.document()
     forms = {f"f{i}": entry for i, entry in enumerate(_controls(document), 1)}
@@ -111,8 +117,15 @@ def submit_form(browser: Browser, ref: str, fields: Fields, submitter: str | Non
     if submitter and button is None:
         raise BrowserError("Submit button is missing from this form.")
     url, method, encoding = _destination(page, document, form, button)
-    if url is None or method not in {"GET", "POST"} or (method == "POST" and encoding != _ENCODING):
-        raise BrowserError("HTML submission requires an HTTP(S) GET or a URL-encoded POST form.")
+    if url is None or method not in {"GET", "POST"} or (method == "POST" and encoding not in {_ENCODING, _MULTIPART}):
+        raise BrowserError("HTML submission requires an HTTP(S) GET or a URL-encoded or multipart POST form.")
+    if files:
+        if method != "POST" or encoding != _MULTIPART:
+            raise BrowserError("File fields require a multipart POST form.")
+        file_fields = {control.get("name") for control in controls if _type(control) == "file"}
+        unknown = {file.field for file in files} - file_fields
+        if unknown:
+            raise BrowserError(f"Unknown file fields. {', '.join(sorted(unknown))}")
 
     remaining = dict(fields)
     overridden = set(fields)
@@ -137,6 +150,8 @@ def submit_form(browser: Browser, ref: str, fields: Fields, submitter: str | Non
     if remaining:
         raise BrowserError(f"Unknown form fields. {', '.join(remaining)}")
 
+    if method == "POST" and encoding == _MULTIPART:
+        return browser.remember(browser.fetch(url, "POST", Multipart(pairs, files or []), form_source=page.url))
     query = urlencode(pairs)
     if method == "GET":
         return browser.open(urlsplit(url)._replace(query=query).geturl())

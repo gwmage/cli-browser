@@ -11,6 +11,10 @@ from .page import Link, Page
 from .profiles import RequestSettings
 
 
+def _read_pages(records: list[dict]) -> list[Page]:
+    return [Page(**(page | {"links": [Link(**link) for link in page["links"]]})) for page in records]
+
+
 @contextmanager
 def browser_session(path: Path, *, settings: RequestSettings | None = None) -> Iterator[Browser]:
     # Reserve a fresh session file with user-only permissions on POSIX.
@@ -22,19 +26,23 @@ def browser_session(path: Path, *, settings: RequestSettings | None = None) -> I
             "(id INTEGER PRIMARY KEY CHECK (id = 1), pages TEXT, cookies TEXT)"
         )
         row = db.execute("SELECT pages, cookies FROM browser_state WHERE id = 1").fetchone()
-        pages = [
-            Page(**(page | {"links": [Link(**link) for link in page["links"]]}))
-            for page in json.loads(row[0])
-        ] if row else []
+        history = json.loads(row[0]) if row else []
+        if isinstance(history, list):
+            history = {"pages": history, "forward": []}
+        pages = _read_pages(history["pages"])
+        forward = _read_pages(history["forward"])
         cookies = [bytes.fromhex(cookie) for cookie in json.loads(row[1])] if row else []
 
-        with Browser(pages, cookies, settings=settings) as browser:
+        with Browser(pages, cookies, settings=settings, forward_pages=forward) as browser:
             yield browser
-            if browser.pages != pages or browser.cookies != cookies:
+            if browser.pages != pages or browser.forward_pages != forward or browser.cookies != cookies:
                 db.execute(
                     "INSERT OR REPLACE INTO browser_state (id, pages, cookies) VALUES (1, ?, ?)",
                     (
-                        json.dumps([asdict(page) for page in browser.pages], ensure_ascii=False),
+                        json.dumps({
+                            "pages": [asdict(page) for page in browser.pages],
+                            "forward": [asdict(page) for page in browser.forward_pages],
+                        }, ensure_ascii=False),
                         json.dumps([cookie.hex() for cookie in browser.cookies]),
                     ),
                 )

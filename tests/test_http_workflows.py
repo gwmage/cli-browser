@@ -1,14 +1,23 @@
 import json
+import sqlite3
 import unittest
+from email import policy
+from email.parser import BytesParser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from threading import Thread
 from unittest.mock import patch
-from urllib.parse import parse_qs
+from urllib.parse import parse_qs, urlsplit
 
 from cli_browser.browser import Browser, BrowserError
 from cli_browser.crawl import crawl_site
 from cli_browser.forms import list_forms, submit_form
 from cli_browser.profiles import RequestSettings
+from cli_browser.state import browser_session
+from cli_browser.transfers import Upload, mcp_file
+
+_BINARY = bytes(range(256)) * 9000
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -16,7 +25,7 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
     def respond(self, status, text="", content_type="text/html", **headers):
-        data = text.encode("utf-8")
+        data = text if isinstance(text, bytes) else text.encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", f"{content_type}; charset=utf-8")
         self.send_header("Content-Length", str(len(data)))
@@ -56,6 +65,19 @@ class Handler(BaseHTTPRequestHandler):
             self.respond(302, Location="/headers")
         elif self.path == "/headers-external":
             self.respond(302, Location=self.server.external_url.rsplit("/", 1)[0] + "/headers")
+        elif self.path == "/upload-form":
+            self.respond(200, '<form method="post" enctype="multipart/form-data" action="/upload">'
+                         '<input type="hidden" name="csrf" value="file-csrf">'
+                         '<input type="file" name="photo"><input name="caption"></form>')
+        elif self.path == "/download":
+            self.respond(200, _BINARY, "application/octet-stream", Content_Disposition='attachment; filename="fixture.bin"')
+        elif self.path == "/download-start":
+            self.respond(302, "Redirect body", Location="/download")
+        elif self.path == "/missing":
+            self.respond(404, "Not found")
+        elif self.path == "/json-objects":
+            value = {"a/b": {"~name": ["first", "\u009b", {"ok": True}]}}
+            self.respond(200, json.dumps(value, ensure_ascii=False), "application/json")
         else:
             self.handle_api()
 
@@ -64,6 +86,17 @@ class Handler(BaseHTTPRequestHandler):
             fields = parse_qs(self.read_body().decode("ascii"))
             self.server.form_result = (fields, self.headers.get("Cookie"), self.headers.get("Origin"))
             self.respond(303, Location="/saved")
+        elif urlsplit(self.path).path == "/upload":
+            content_type = self.headers["Content-Type"]
+            email = BytesParser(policy=policy.default).parsebytes(
+                f"Content-Type: {content_type}\r\nMIME-Version: 1.0\r\n\r\n".encode("ascii") + self.read_body(),
+            )
+            self.server.uploaded = [
+                (part.get_param("name", header="content-disposition"), part.get_filename(), part.get_payload(decode=True))
+                for part in email.iter_parts()
+            ]
+            self.server.upload_query = parse_qs(urlsplit(self.path).query)
+            self.respond(201, '{"uploaded":true}', "application/json")
         else:
             self.handle_api()
 
@@ -200,3 +233,77 @@ class HttpWorkflowTests(unittest.TestCase):
         self.browser.configure(RequestSettings.create("plain"))
         restored = json.loads(self.browser.open(self.base + "/headers").text)
         self.assertEqual(restored["cookie"], ["session=active"])
+
+    def test_multipart_api_and_form_uploads_keep_contents_and_query(self):
+        with TemporaryDirectory() as work:
+            image = Path(work) / "sample-\uD55C.png"
+            data = b"\x00\xff\x10abc"
+            image.write_bytes(data)
+            result = self.browser.request(
+                "POST", self.base + "/upload?existing=kept", {"title": "Photo", "tags": ["a", "b"]},
+                query={"tag": ["two words", "a+b"]}, files=[Upload("attachment", image)],
+            )
+            self.assertEqual(result.status, 201)
+            self.assertEqual(self.server.upload_query, {"existing": ["kept"], "tag": ["two words", "a+b"]})
+            self.assertEqual(self.server.uploaded, [
+                ("title", None, b"Photo"), ("tags", None, b"a"), ("tags", None, b"b"),
+                ("attachment", image.name, data),
+            ])
+
+            self.browser.open(self.base + "/upload-form")
+            submitted = submit_form(self.browser, "f1", {"caption": "test"}, files=[Upload("photo", image)])
+            self.assertEqual(submitted.json_value("/uploaded")["value"], True)
+            self.assertEqual(self.server.uploaded, [("csrf", None, b"file-csrf"), ("caption", None, b"test"),
+                                                   ("photo", image.name, data)])
+
+    def test_download_streams_final_body_and_preserves_existing_files(self):
+        with TemporaryDirectory() as work:
+            folder = Path(work)
+            output = folder / "test.bin"
+            saved = self.browser.download(self.base + "/download-start", output)
+            self.assertEqual((saved["url"], saved["bytes"]), (self.base + "/download", len(_BINARY)))
+            self.assertEqual(output.read_bytes(), _BINARY)
+            with self.assertRaises(FileExistsError):
+                self.browser.download(self.base + "/download", output)
+            with self.assertRaisesRegex(BrowserError, "HTTP 404"):
+                self.browser.download(self.base + "/missing", folder / "failed.bin")
+            with self.assertRaisesRegex(BrowserError, "exceeded 2 bytes"):
+                self.browser.download(self.base + "/missing", folder / "oversized.bin", max_bytes=2)
+            self.assertEqual(list(folder.iterdir()), [output])
+            self.assertEqual(output.read_bytes(), _BINARY)
+            with patch.dict("os.environ", {"CLI_BROWSER_FILES_DIR": work}):
+                self.assertEqual(mcp_file("test.bin"), output.resolve())
+                with self.assertRaisesRegex(ValueError, "relative file path"):
+                    mcp_file("../outside.bin")
+
+    def test_legacy_history_is_read_and_forward_survives_new_sessions(self):
+        with TemporaryDirectory() as work:
+            db_path = Path(work) / "browser.sqlite3"
+            with sqlite3.connect(db_path) as db:
+                db.execute("CREATE TABLE browser_state (id INTEGER PRIMARY KEY, pages TEXT, cookies TEXT)")
+                db.execute("INSERT INTO browser_state VALUES (1, ?, '[]')", (json.dumps([{
+                    "url": self.base + "/", "status": 200, "content_type": "text/html",
+                    "text": "Legacy snapshot", "links": [], "title": "",
+                }]),))
+            db.close()
+            with browser_session(db_path) as browser:
+                self.assertEqual(browser.page.text, "Legacy snapshot")
+                browser.open(self.base + "/two")
+                self.assertEqual(browser.back().text, "Legacy snapshot")
+            with browser_session(db_path) as browser:
+                self.assertIn("First", browser.reload().text)
+                self.assertEqual(browser.forward().url, self.base + "/two")
+                browser.back()
+                browser.open(self.base + "/headers")
+                with self.assertRaisesRegex(BrowserError, "no next page"):
+                    browser.forward()
+
+    def test_structured_extracts_json_with_pointer_and_paginates_css(self):
+        html = self.browser.open(self.base)
+        self.assertEqual(html.select(".next", "href", limit=1)["next_offset"], 1)
+        self.assertEqual(html.select(".next", "href", limit=1, offset=1)["elements"][0]["value"], "/two#top")
+        data = self.browser.open(self.base + "/json-objects")
+        self.assertEqual(data.json_value("/a~1b/~0name", limit=1, offset=1)["value"], ["\u009b"])
+        self.assertEqual(data.json_value("/a~1b/~0name/2/ok")["value"], True)
+        with self.assertRaisesRegex(ValueError, "does not exist"):
+            data.json_value("/a~1b/missing")

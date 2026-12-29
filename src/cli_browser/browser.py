@@ -4,7 +4,12 @@ import json
 import os
 import re
 from contextlib import closing, nullcontext
+from dataclasses import dataclass
+from io import BytesIO
+from pathlib import Path
+from tempfile import NamedTemporaryFile
 from time import monotonic
+from typing import BinaryIO
 from urllib.parse import urlencode, urldefrag, urlsplit
 
 from curl_cffi import Curl, CurlError, CurlInfo, CurlOpt
@@ -12,16 +17,27 @@ from curl_cffi.curl import CURL_WRITEFUNC_ERROR
 
 from .page import Page, clean_text, http_url, parse_page, resolve_url
 from .profiles import HeaderLines, RequestSettings, origin
+from .transfers import DEFAULT_DOWNLOAD_BYTES, Multipart, Upload
 
 _MAX_RESPONSE_BYTES = 2 * 1024 * 1024
 _HISTORY_SIZE = 11
 _METHODS = ("GET", "HEAD", "POST", "PUT", "PATCH", "DELETE")
 _REDIRECTS = {301, 302, 303, 307, 308}
-_VISIBLE_HEADERS = {"location", "link", "etag", "retry-after", "allow"}
+_VISIBLE_HEADERS = {"location", "link", "etag", "retry-after", "allow", "content-disposition"}
+_Body = bytes | Multipart | None
 
 
 class BrowserError(Exception):
     """A browser operation could not be completed."""
+
+
+@dataclass(frozen=True)
+class _Response:
+    url: str
+    status: int
+    media_type: str
+    headers: dict[str, str]
+    size: int
 
 
 def _bearer(url: str) -> bytes:
@@ -42,9 +58,10 @@ def _bearer(url: str) -> bytes:
 class Browser:
     def __init__(
         self, pages: list[Page] | None = None, cookies: list[bytes] | None = None,
-        *, settings: RequestSettings | None = None,
+        *, settings: RequestSettings | None = None, forward_pages: list[Page] | None = None,
     ):
         self.pages = list(pages or [])
+        self.forward_pages = list(forward_pages or [])
         self.cookies = list(cookies or [])
         self._settings = settings or RequestSettings()
         self._curl: Curl | None = None
@@ -91,10 +108,10 @@ class Browser:
         return self.pages[-1]
 
     def _transfer(
-        self, curl: Curl, url: str, method: str, body: bytes | None,
+        self, curl: Curl, url: str, method: str, body: _Body,
         content_type: str, authorization: bytes | None, deadline: float,
-        form_source: str | None, overrides: HeaderLines,
-    ) -> tuple[int, str, dict[str, str], bytes]:
+        form_source: str | None, overrides: HeaderLines, sink: BinaryIO, max_bytes: int,
+    ) -> _Response:
         time_left = int((deadline - monotonic()) * 1000)
         if time_left <= 0:
             raise BrowserError("HTTP request timed out.")
@@ -119,10 +136,11 @@ class Browser:
             generated["origin"] = f"Origin: {source.scheme}://{source.netloc}".encode("ascii")
             if origin(form_source) == origin(url):
                 generated["referer"] = f"Referer: {urldefrag(form_source).url}".encode("ascii")
+        multipart = body if isinstance(body, Multipart) else None
         if method == "HEAD":
             curl.setopt(CurlOpt.NOBODY, 1)
-        elif body is not None or method in {"POST", "PUT", "PATCH"}:
-            data = body if body is not None else b""
+        elif multipart is None and (body is not None or method in {"POST", "PUT", "PATCH"}):
+            data = body if isinstance(body, bytes) else b""
             curl.setopt(CurlOpt.POSTFIELDSIZE, len(data))
             curl.setopt(CurlOpt.POSTFIELDS, data)
             if content_type:
@@ -135,17 +153,23 @@ class Browser:
         if request_headers:
             curl.setopt(CurlOpt.HTTPHEADER, request_headers)
 
-        response = bytearray()
         headers: dict[str, str] = {}
         exceeded = False
+        size = 0
+        write_error: OSError | None = None
 
         def collect(chunk: bytes) -> int:
-            nonlocal exceeded
-            if len(response) + len(chunk) > _MAX_RESPONSE_BYTES:
+            nonlocal exceeded, size, write_error
+            if size + len(chunk) > max_bytes:
                 exceeded = True
                 return CURL_WRITEFUNC_ERROR
-            response.extend(chunk)
-            return len(chunk)
+            try:
+                written = sink.write(chunk)
+            except OSError as exc:
+                write_error = exc
+                return CURL_WRITEFUNC_ERROR
+            size += written
+            return written
 
         def collect_header(line: bytes) -> int:
             if line.startswith(b"HTTP/"):
@@ -160,22 +184,28 @@ class Browser:
         curl.setopt(CurlOpt.WRITEFUNCTION, collect)
         curl.setopt(CurlOpt.HEADERFUNCTION, collect_header)
         try:
-            curl.perform()
+            with multipart.attach(curl) if multipart else nullcontext():
+                curl.perform()
         except CurlError as exc:
             if exceeded:
-                raise BrowserError("The response exceeded 2 MiB.") from exc
+                limit = "2 MiB" if max_bytes == _MAX_RESPONSE_BYTES else f"{max_bytes} bytes"
+                raise BrowserError(f"The response exceeded {limit}.") from exc
+            if write_error is not None:
+                raise write_error from exc
             raise
-        return (
+        return _Response(
+            http_url(curl.getinfo(CurlInfo.EFFECTIVE_URL).decode("utf-8")),
             curl.getinfo(CurlInfo.RESPONSE_CODE),
             curl.getinfo(CurlInfo.CONTENT_TYPE).decode("latin-1"),
             headers,
-            bytes(response),
+            size,
         )
 
-    def fetch(
-        self, url: str, method: str = "GET", body: bytes | None = None, content_type: str = "",
+    def _exchange(
+        self, url: str, sink: BinaryIO, method: str = "GET", body: _Body = None, content_type: str = "",
         *, authenticated: bool = False, same_origin: bool = False, form_source: str | None = None,
-    ) -> Page:
+        max_bytes: int = _MAX_RESPONSE_BYTES, timeout: float = 20,
+    ) -> _Response:
         url = http_url(url)
         method = method.upper()
         if method not in _METHODS:
@@ -190,18 +220,20 @@ class Browser:
             raise BrowserError("Use either the managed API token or a custom Authorization or Host header.")
         authorization = _bearer(url) if authenticated else None
         isolate = "host" in custom_names
-        deadline = monotonic() + 20
+        deadline = monotonic() + timeout
 
         try:
             # libcurl uses a custom Host for cookie matching, so use a separate cookie jar for that request.
             connection = closing(Curl()) if isolate else nullcontext(self._connection())
             with connection as curl:
                 for hop in range(11):
-                    status, media_type, headers, response = self._transfer(
+                    response = self._transfer(
                         curl, url, method, body, content_type, authorization, deadline,
                         form_source if hop == 0 else None, custom if origin(url) == initial_origin else (),
+                        sink, max_bytes,
                     )
-                    target = resolve_url(url, headers["location"]) if status in _REDIRECTS and headers.get("location") else None
+                    status, location = response.status, response.headers.get("location")
+                    target = resolve_url(url, location) if status in _REDIRECTS and location else None
                     if target is None:
                         break
                     next_method = method
@@ -214,9 +246,9 @@ class Browser:
                     if next_method != method:
                         body, content_type = None, ""
                     method, url = next_method, target
+                    sink.seek(0)
+                    sink.truncate()
 
-                effective_url = curl.getinfo(CurlInfo.EFFECTIVE_URL).decode("utf-8")
-                page = parse_page(http_url(effective_url), status, media_type, response, headers)
                 if not isolate:
                     self.cookies = curl.getinfo(CurlInfo.COOKIELIST)
         except CurlError as exc:
@@ -226,9 +258,21 @@ class Browser:
             self.close()
             raise
 
-        return page
+        return response
+
+    def fetch(
+        self, url: str, method: str = "GET", body: _Body = None, content_type: str = "",
+        *, authenticated: bool = False, same_origin: bool = False, form_source: str | None = None,
+    ) -> Page:
+        with BytesIO() as sink:
+            response = self._exchange(
+                url, sink, method, body, content_type, authenticated=authenticated,
+                same_origin=same_origin, form_source=form_source,
+            )
+            return parse_page(response.url, response.status, response.media_type, sink.getvalue(), response.headers)
 
     def remember(self, page: Page) -> Page:
+        self.forward_pages.clear()
         self.pages.append(page)
         del self.pages[:-_HISTORY_SIZE]
         return page
@@ -236,9 +280,26 @@ class Browser:
     def open(self, url: str) -> Page:
         return self.remember(self.fetch(url))
 
-    def request(self, method: str, url: str, payload=None, *, form: bool = False, authenticated: bool = False) -> Page:
+    def request(
+        self, method: str, url: str, payload=None, *, form: bool = False, authenticated: bool = False,
+        query: dict[str, str | list[str]] | None = None, files: list[Upload] | None = None,
+    ) -> Page:
         body, content_type = None, ""
-        if payload is not None and form:
+        if query:
+            parts = urlsplit(http_url(url))
+            params = "&".join(item for item in (parts.query, urlencode(query, doseq=True)) if item)
+            url = parts._replace(query=params).geturl()
+        if files:
+            if form or (payload is not None and not isinstance(payload, dict)):
+                raise ValueError("Multipart uploads take a JSON object for text fields and use multipart encoding.")
+            fields = []
+            for name, value in (payload or {}).items():
+                for item in value if isinstance(value, list) else [value]:
+                    if not isinstance(item, str):
+                        raise ValueError("Multipart fields must be strings or lists of strings.")
+                    fields.append((name, item))
+            body = Multipart(fields, files)
+        elif payload is not None and form:
             if not isinstance(payload, dict):
                 raise ValueError("Form request data must be a JSON object.")
             body = urlencode(payload, doseq=True).encode("ascii")
@@ -247,6 +308,34 @@ class Browser:
             body = json.dumps(payload, ensure_ascii=False, allow_nan=False).encode("utf-8")
             content_type = "application/json"
         return self.remember(self.fetch(url, method, body, content_type, authenticated=authenticated))
+
+    def download(
+        self, url: str, output: Path, *, authenticated: bool = False, max_bytes: int = DEFAULT_DOWNLOAD_BYTES,
+    ) -> dict:
+        if max_bytes < 1:
+            raise ValueError("Download size limit must be positive.")
+        output = output.expanduser().absolute()
+        if output.exists() or output.is_symlink():
+            raise FileExistsError(f"Download destination already exists. {output}")
+
+        with NamedTemporaryFile(mode="w+b", prefix=".cli-browser-", dir=output.parent, delete=False) as sink:
+            stage = Path(sink.name)
+            try:
+                response = self._exchange(url, sink, authenticated=authenticated, max_bytes=max_bytes, timeout=120)
+                if not 200 <= response.status < 300:
+                    raise BrowserError(f"Download failed with HTTP {response.status}.")
+                sink.close()
+                # Publish the finished file only if the destination is still unused.
+                if os.name == "nt":
+                    stage.rename(output)
+                else:
+                    os.link(stage, output)
+            finally:
+                sink.close()
+                stage.unlink(missing_ok=True)
+
+        return {"url": response.url, "status": response.status, "bytes": response.size,
+                "content_type": response.media_type, "path": str(output)}
 
     def click(self, ref: str) -> Page:
         links = self.page.links
@@ -259,11 +348,23 @@ class Browser:
     def back(self) -> Page:
         if len(self.pages) < 2:
             raise BrowserError("There is no previous page.")
-        self.pages.pop()
+        self.forward_pages.append(self.pages.pop())
         return self.page
+
+    def forward(self) -> Page:
+        if not self.forward_pages:
+            raise BrowserError("There is no next page.")
+        self.pages.append(self.forward_pages.pop())
+        return self.page
+
+    def reload(self, *, authenticated: bool = False) -> Page:
+        refreshed = self.fetch(self.page.url, authenticated=authenticated)
+        self.pages[-1] = refreshed
+        return refreshed
 
     def reset(self) -> dict:
         self.close()
         self.pages.clear()
+        self.forward_pages.clear()
         self.cookies.clear()
         return {"reset": True}

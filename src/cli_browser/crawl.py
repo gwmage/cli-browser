@@ -1,4 +1,3 @@
-import json
 from collections import deque
 from urllib.parse import urldefrag
 
@@ -10,7 +9,7 @@ from .profiles import origin
 def _discovered_links(page: Page, link_selector, next_field: str | None) -> list[str]:
     if next_field:
         try:
-            value = json.loads(page.text)
+            value = page.json_document()
         except ValueError:
             return []
         for key in next_field.split("."):

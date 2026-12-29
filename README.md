@@ -22,11 +22,13 @@ CLI만 쓰려면 설치 명령의 `".[mcp]"` 자리에 `.`을 넣습니다.
 & $browser find "example"
 & $browser click l1
 & $browser back
+& $browser forward
+& $browser reload
 ```
 
 `open`과 `click`의 응답에는 최종 URL, HTTP 상태, 본문, 현재 페이지의 링크 ID가 들어갑니다. JSON의 `next_text_offset`이나 `next_link_offset`에 값이 있으면 해당 값을 `snapshot --text-offset` 또는 `snapshot --link-offset`에 넘겨 이어서 읽을 수 있습니다.
 
-CLI는 작업 디렉터리의 `.cli-browser.sqlite3`에 쿠키와 최근 방문 페이지를 저장합니다. 여러 작업을 독립적으로 탐색하려면 각 호출에 `--session 작업이름.sqlite3`을 지정합니다. `reset`은 선택된 세션을 초기화합니다.
+`back`과 `forward`는 저장된 페이지를 읽고, `reload`는 현재 URL을 GET으로 다시 요청합니다. CLI는 작업 디렉터리의 `.cli-browser.sqlite3`에 쿠키와 탐색 이력을 저장합니다. 여러 작업을 독립적으로 탐색하려면 각 호출에 `--session 작업이름.sqlite3`을 지정합니다. `reset`은 선택된 세션을 초기화합니다.
 
 ## 브라우저 프로필과 요청 헤더
 
@@ -55,9 +57,17 @@ CLI의 헤더 옵션은 해당 호출의 최초 요청과 같은 출처의 리�
 
 다음 페이지 URL이 JSON 안에 들어 있는 API는 `--next-field paging.next`처럼 지정합니다. `--max-pages`와 `--max-depth`로 범위를 정할 수 있고, 크롤링 결과에는 페이지별 상태 코드와 요청 오류가 들어갑니다.
 
+`select`와 `json-value`는 `--offset`과 `--limit`으로 결과를 나눠 읽을 수 있습니다. `json-value`에서 포인터를 생략하면 JSON 응답의 루트를 읽습니다.
+
+```powershell
+& $browser --json select 'main a' --attribute href --offset 20 --limit 20
+& $browser --json request GET https://api.example.test/posts --param 'limit=5' --auth
+& $browser --json json-value '/data/0/id'
+```
+
 ## 폼 제출과 API 요청
 
-`forms`로 현재 페이지의 폼과 필드, 버튼 참조를 확인합니다. `submit`은 URL 인코딩을 쓰는 HTML 폼을 제출하며, 서버에서 제공한 숨은 필드와 세션 쿠키를 함께 사용합니다. 반복 필드는 `--field`를 여러 번 지정할 수 있습니다.
+`forms`로 현재 페이지의 폼과 필드, 버튼 참조를 확인합니다. `submit`은 URL 인코딩 또는 multipart HTML 폼을 제출하며, 서버에서 제공한 숨은 필드와 세션 쿠키를 함께 사용합니다. 반복 필드는 `--field`를 여러 번 지정할 수 있습니다.
 
 ```powershell
 & $browser --json forms
@@ -71,6 +81,16 @@ CLI의 헤더 옵션은 해당 호출의 최초 요청과 같은 출처의 리�
 & $browser --json request GET https://api.example.test/posts/123 --auth
 & $browser --json request PATCH https://api.example.test/posts/123 --data-file changes.json --auth
 & $browser --json request DELETE https://api.example.test/posts/123 --auth
+```
+
+## 파일 업로드와 다운로드
+
+`submit`과 `request`의 `--file '필드=경로'` 옵션은 파일을 multipart로 첨부합니다. API 요청에 `--data-file`을 함께 지정하면 JSON 객체의 문자열과 문자열 목록을 multipart 텍스트 필드로 보냅니다. `download`는 받은 데이터를 지정한 새 파일에 저장합니다. 기본 크기 제한은 64 MiB이며 `--max-bytes`로 바꿀 수 있습니다.
+
+```powershell
+& $browser --json submit f1 --file 'photo=photo.png'
+& $browser --json request POST https://api.example.test/posts --data-file post.json --file 'photo=photo.png' --auth
+& $browser download https://api.example.test/exports/report.pdf --output report.pdf --auth
 ```
 
 ## LLM에 연결
@@ -88,6 +108,8 @@ MCP에서는 `profiles`로 프리셋을 확인하고 `configure`로 이후 요�
 ```json
 {"profile":"safari-ios","headers":["Accept-Language: ko-KR,ko;q=0.9"],"header_origin":"https://example.com"}
 ```
+
+MCP에서 파일을 업로드하거나 내려받으려면 서버 프로세스의 `CLI_BROWSER_FILES_DIR`에 작업 폴더를 지정합니다. `request`와 `submit`의 `files`에는 `[ {"field":"photo","path":"photo.png"} ]` 형식으로 첨부파일을 넘깁니다. `download`의 `output`도 같은 폴더 기준의 상대 경로입니다.
 
 ## 지원 범위
 
