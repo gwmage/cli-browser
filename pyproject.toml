@@ -15,7 +15,11 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-mcp = ["mcp>=1.23,<2"]
+mcp = ["mcp>=1.23,<2", "uvicorn>=0.31,<1"]
+chromium = ["playwright>=1.51,<2"]
+agent = ["openai>=1.80,<3"]
+vault = ["keyring>=25,<27"]
+desktop = ["pywinauto>=0.6.9,<1; sys_platform == 'win32'", "psutil>=5.9,<8; sys_platform == 'win32'"]
 
 [project.scripts]
 cli-browser = "cli_browser.cli:main"

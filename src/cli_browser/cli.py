@@ -16,9 +16,13 @@ _JSON_CONTROLS = {code: f"\\u{code:04x}" for code in range(0x7F, 0xA0)}
 
 
 def _parser() -> argparse.ArgumentParser:
+    from .task_cli import add_task_commands
+    from .vault import add_vault_commands
+
     parser = argparse.ArgumentParser(prog="cli-browser", description="Browse HTTP pages in the terminal.")
     parser.add_argument("--session", type=Path, default=Path(".cli-browser.sqlite3"), help="Path to a session database.")
     parser.add_argument("--json", action="store_true", help="Write machine-readable JSON.")
+    parser.add_argument("--workspace", type=Path, default=Path(".cli-browser-work"), help="Directory for task history, notes, and routines.")
     parser.add_argument("--profile", "--preset", choices=PROFILES, default=DEFAULT_PROFILE, help="HTTP browser profile.")
     parser.add_argument("-H", "--header", action="append", metavar="NAME: VALUE", help="Override a request header. Repeat to add more.")
     parser.add_argument("--header-origin", help="Limit custom headers to this HTTP(S) origin.")
@@ -89,7 +93,32 @@ def _parser() -> argparse.ArgumentParser:
     download.add_argument("--auth", action="store_true", help="Use the configured API bearer token.")
 
     commands.add_parser("reset", help="Clear cookies and page history for this session.")
-    commands.add_parser("mcp", help="Serve the browser tools via MCP over stdio.")
+    chromium = commands.add_parser("chromium", help="Run an optional headless Chromium script or interactive JSON line session.")
+    chromium_input = chromium.add_mutually_exclusive_group()
+    chromium_input.add_argument("--file", type=Path, help="Read a JSON array of browser actions from this file.")
+    chromium_input.add_argument("--repl", action="store_true", help="Keep one browser alive and read actions one JSON object per line.")
+    chromium.add_argument("--profile-dir", type=Path, help="Use a dedicated persistent Chromium profile.")
+    chromium.add_argument("--storage-state", type=Path, help="Initialize an ephemeral context from a saved Playwright state.")
+    chromium.add_argument("--vault", action="store_true", help="Allow Chromium to use saved origin-bound logins.")
+
+    desktop = commands.add_parser("desktop", help="Control approved Windows applications through UI Automation.")
+    desktop.add_argument("--allow-app", type=Path, action="append", required=True, metavar="EXE")
+    desktop.add_argument("--file", type=Path, help="Read a JSON array of desktop actions.")
+
+    mcp = commands.add_parser("mcp", help="Serve the browser tools via MCP over stdio.")
+    mcp.add_argument("--chromium", action="store_true", help="Also expose optional headless Chromium tools.")
+    mcp.add_argument("--chromium-profile-dir", type=Path)
+    mcp.add_argument("--chromium-storage-state", type=Path)
+    mcp.add_argument("--chromium-vault", action="store_true")
+    mcp.add_argument("--desktop-app", type=Path, action="append", metavar="EXE", help="Allow control of a Windows application.")
+    mcp.add_argument("--workspace-tools", action="store_true", help="Expose workspace tasks and memory over MCP.")
+    mcp.add_argument("--http-port", type=int, help="Serve authenticated Streamable HTTP on loopback instead of stdio.")
+    remote = commands.add_parser("remote", help="List or call tools on an authenticated remote MCP host.")
+    remote.add_argument("url")
+    remote.add_argument("tool", nargs="?", help="Omit to list the host's tools.")
+    remote.add_argument("--args-file", type=Path, help="Read a tool's arguments from a JSON object file.")
+    add_task_commands(commands)
+    add_vault_commands(commands)
     return parser
 
 
@@ -195,7 +224,7 @@ def _display(result: dict) -> None:
             print(f"\n[{item['offset']}] {item['text']}")
         return
 
-    if "status" not in result:
+    if "status" not in result or "title" not in result:
         print(json.dumps(result, ensure_ascii=False, indent=2).translate(_JSON_CONTROLS))
         return
 
@@ -215,6 +244,8 @@ def _display(result: dict) -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
+    from .task_cli import TASK_COMMANDS, run_task_command
+
     args = _parser().parse_args(argv)
     if args.command != "mcp":
         for stream in (sys.stdout, sys.stderr):
@@ -222,6 +253,16 @@ def main(argv: list[str] | None = None) -> int:
                 stream.reconfigure(encoding="utf-8", errors="backslashreplace")
 
     try:
+        if args.command == "chromium":
+            import asyncio
+
+            from .chromium import chromium_cli
+
+            return asyncio.run(chromium_cli(args.profile_dir, args.storage_state, args.file, args.repl, args.vault))
+        if args.command == "desktop":
+            from .desktop import desktop_cli
+
+            return desktop_cli(args.allow_app, args.file)
         settings = RequestSettings.create(args.profile, args.header, not args.no_default_headers, args.header_origin)
         if args.command == "mcp":
             try:
@@ -231,9 +272,27 @@ def main(argv: list[str] | None = None) -> int:
                     raise
                 print('Install the MCP extra with pip install -e ".[mcp]".', file=sys.stderr)
                 return 1
-            serve(settings)
+            if not args.chromium and (args.chromium_profile_dir or args.chromium_storage_state or args.chromium_vault):
+                raise ValueError("Specify mcp --chromium before adding its profile, storage state, or vault settings.")
+            serve(settings, chromium=args.chromium, profile_dir=args.chromium_profile_dir,
+                  storage_state=args.chromium_storage_state, workspace_dir=args.workspace if args.workspace_tools else None,
+                  http_port=args.http_port, vault=args.chromium_vault, desktop_apps=args.desktop_app)
             return 0
-        result = _run(args, settings)
+        if args.command == "remote":
+            import asyncio
+
+            from .remote import remote_call
+
+            arguments = json.loads(args.args_file.read_text(encoding="utf-8-sig")) if args.args_file else None
+            result = asyncio.run(remote_call(args.url, args.tool, arguments))
+        elif args.command == "vault":
+            from .vault import vault_command
+
+            result = vault_command(args)
+        else:
+            result = run_task_command(args, settings) if args.command in TASK_COMMANDS else _run(args, settings)
+    except KeyboardInterrupt:
+        return 130
     except (BrowserError, OSError, sqlite3.Error, ValueError) as exc:
         message = clean_text(str(exc))
         print(json.dumps({"error": message}, ensure_ascii=False) if args.json else message, file=sys.stderr)
@@ -241,6 +300,12 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.json:
         print(json.dumps(result, ensure_ascii=False).translate(_JSON_CONTROLS))
+    elif args.command == "exec" or (args.command == "session" and args.action == "resume"):
+        print(result.get("answer") or result.get("error") or f"Task {result['status']}.")
     else:
         _display(result)
+    if args.command == "exec" or (args.command == "session" and args.action == "resume"):
+        return 0 if result["status"] == "completed" else 1
+    if args.command == "remote" and result.get("isError"):
+        return 1
     return 0

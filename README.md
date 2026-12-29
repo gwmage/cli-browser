@@ -111,6 +111,62 @@ MCP에서는 `profiles`로 프리셋을 확인하고 `configure`로 이후 요�
 
 MCP에서 파일을 업로드하거나 내려받으려면 서버 프로세스의 `CLI_BROWSER_FILES_DIR`에 작업 폴더를 지정합니다. `request`와 `submit`의 `files`에는 `[ {"field":"photo","path":"photo.png"} ]` 형식으로 첨부파일을 넘깁니다. `download`의 `output`도 같은 폴더 기준의 상대 경로입니다.
 
+## 선택형 headless Chromium
+
+기본 탐색 명령은 `curl_cffi`를 계속 사용합니다. JavaScript 페이지와 탭 조작이 필요한 작업에서 `chromium` 명령, `mcp --chromium` 또는 `exec --chromium`을 지정합니다. 해당 프로세스가 첫 Chromium 작업을 받을 때 엔진이 시작되고, 기본 HTTP 명령에는 Chromium 설치가 필요 없습니다.
+
+```powershell
+.\.venv\Scripts\python.exe -m pip install -e ".[mcp,chromium]"
+$env:PLAYWRIGHT_BROWSERS_PATH = Join-Path (Get-Location) '.playwright'
+.\.venv\Scripts\python.exe -m playwright install --only-shell chromium
+```
+
+```powershell
+@'
+[{"action":"open","url":"https://example.com"},{"action":"snapshot","aria":true},{"action":"screenshot","output":"example.png"}]
+'@ | & $browser chromium
+
+& $browser chromium --repl --profile-dir .cli-browser-work/my-browser
+& $browser mcp --chromium --chromium-profile-dir .cli-browser-work/my-browser
+```
+
+`chromium --file steps.json`은 JSON 배열을 실행합니다. `--repl`은 탭을 유지하면서 JSON 객체를 한 줄씩 받아 실행합니다. `tabs`, `focus`, `close_tab`으로 탭을 관리하고 `click`, `fill`, `press`, `choose`, `wait`, `select`로 페이지를 조작합니다. `evaluate`는 현재 페이지에서 JavaScript를 실행하고, `upload`와 `download`는 렌더링된 페이지의 파일 컨트롤을 사용합니다. MCP에서는 `chromium_run`과 이미지 응답을 보내는 `chromium_screenshot`을 사용할 수 있습니다.
+
+`--profile-dir`로 이 도구 전용 Chromium 프로필을 선택하면 로그인 상태를 후속 실행에서도 사용할 수 있습니다. `save_storage`와 `--storage-state`는 명시적으로 선택한 Playwright 저장 상태 파일을 사용합니다. [Playwright 브라우저 설치](https://playwright.dev/python/docs/browsers)
+
+## 에이전트 작업, 메모리, 예약 실행
+
+`exec`는 설정한 모델의 도구 호출을 실행하고 작업과 도구 결과를 로컬 작업 공간에 기록합니다. `session inspect`에서 진행 상태를 보고, `session steer`, `session stop`, `session resume`으로 작업에 개입할 수 있습니다. 기본 작업은 조회 도구에 접근하며, 제출이나 쓰기 요청이 필요한 작업에는 `--allow-write`를 붙입니다. `--instructions 작업방법.md`로 재사용할 지시를 붙일 수 있습니다.
+
+```powershell
+.\.venv\Scripts\python.exe -m pip install -e ".[agent]"
+# OPENAI_API_KEY와 사용할 OPENAI_MODEL을 셸 환경에 설정합니다.
+& $browser exec 'IANA의 예약 도메인 문서를 열고 요점만 정리해'
+& $browser session list
+& $browser memory remember '리포트 형식' '검증한 링크와 상태 코드를 같이 적기'
+& $browser memory search '리포트'
+& $browser memory search '보고서에 출처를 남기는 규칙' --semantic
+& $browser routine add iana-check 'IANA 예약 도메인 문서를 확인해' --every 60
+& $browser routine watch
+```
+
+`routine watch`는 로컬 프로세스가 실행되는 동안 예정된 작업을 시작합니다. `routine run-due`는 한 번만 확인하고, `routine pause`와 `routine resume`으로 일정을 멈추거나 다시 시작합니다. 메모리는 기본으로 로컬 키워드 검색을 사용합니다. `--semantic`을 선택하면 쿼리와 아직 색인되지 않은 노트가 설정된 임베딩 API로 전송되고, 생성된 벡터는 작업 공간에 캐시됩니다. [OpenAI API 도구 호출](https://developers.openai.com/api/docs/guides/function-calling) · [임베딩 문서](https://developers.openai.com/api/docs/guides/embeddings)
+
+## 로컬 자격 증명과 Windows 앱
+
+`[vault]`를 설치하면 `vault set https://example.com work --username 이름`으로 운영체제 키링에 로그인 정보를 저장할 수 있습니다. `chromium --vault` 또는 `mcp --chromium --chromium-vault`에서 `login` 동작에 저장한 `label`, `username_selector`, `password_selector`, `submit_selector`를 전달합니다. 저장한 출처에서만 로그인 양식을 제출하며 응답에 비밀번호를 포함하지 않습니다.
+
+Windows에서 `[desktop]`을 설치하면 `desktop --allow-app 실행파일경로 --file steps.json`으로 지정한 앱의 열린 창을 조작할 수 있습니다. `windows`로 창 핸들을 확인하고 `inspect`로 UI Automation 컨트롤을 확인합니다. `invoke`는 컨트롤을 실행하고 `set_text`는 텍스트 필드에 입력합니다. MCP에서도 `--desktop-app 실행파일경로`를 지정한 경우에만 `desktop_run`을 사용할 수 있습니다. [Windows UI Automation 연동](https://github.com/pywinauto/pywinauto) · [운영체제 키링](https://keyring.readthedocs.io/en/stable/)
+
+## 원격 MCP
+
+`mcp --workspace-tools`를 지정하면 저장된 작업 실행·상태 확인·중단·재개와 메모리 검색을 MCP에 노출합니다. `mcp --http-port 8765`는 로컬 루프백 `http://127.0.0.1:8765/mcp`에서 Streamable HTTP를 제공합니다. `CLI_BROWSER_REMOTE_TOKEN`에 32자 이상의 비공개 토큰을 설정하고, 클라이언트에서 Bearer 인증을 사용합니다. 다른 컴퓨터에서는 SSH의 로컬 포트 포워딩으로 같은 호스트의 세션과 작업 공간을 제어할 수 있습니다. [MCP 전송 사양](https://modelcontextprotocol.io/specification/2025-06-18/basic/transports)
+
+```powershell
+& $browser --json remote http://127.0.0.1:8765/mcp
+& $browser --json remote http://127.0.0.1:8765/mcp task_list
+```
+
 ## 지원 범위
 
 서버가 반환한 HTML, 일반 텍스트, JSON, XML을 처리합니다. 페이지가 JavaScript 실행 뒤에 데이터를 받는 경우, 접근 권한이 있는 서비스 API를 `request` 또는 `crawl`에서 호출할 수 있습니다. Threads의 게시 및 프로필 조회는 해당 권한이 있는 Threads API 토큰을 사용합니다. [Meta Threads API 문서](https://www.postman.com/meta/threads/documentation/dht3nzz/threads-api)
@@ -120,3 +176,5 @@ MCP에서 파일을 업로드하거나 내려받으려면 서버 프로세스의
 ```powershell
 .\.venv\Scripts\python.exe -m unittest discover -s tests -v
 ```
+
+설치한 headless Chromium까지 검증하려면 같은 셸에서 `CLI_BROWSER_TEST_CHROMIUM=1`을 설정하고 테스트합니다.
